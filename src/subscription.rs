@@ -30,6 +30,12 @@ impl Engine {
 }
 
 impl Subscription {
+    /// The last snapshot through which this subscription was checked, including
+    /// commits that did not change its result.
+    pub fn fresh_through_commit(&self) -> String {
+        self.cursor.to_string()
+    }
+
     pub fn refresh(&mut self, engine: &Engine) -> Result<Option<QueryResult>, AnalyticsError> {
         let snapshot = engine.snapshot()?;
         if snapshot.commit_id < self.cursor {
