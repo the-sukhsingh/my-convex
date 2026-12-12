@@ -108,6 +108,7 @@ impl AnalyticsServer {
             .route("/health", get(health))
             .route("/v1/ingest", post(ingest))
             .route("/v1/query", post(query))
+            .route("/v1/schema", get(schema_status).post(deploy_schema))
             .route("/v1/subscribe", get(subscribe))
             .layer(DefaultBodyLimit::max(1_048_576))
             .layer(middleware::from_fn_with_state(self.state.clone(), admit))
@@ -210,6 +211,20 @@ impl From<CoordinatorError> for ApiError {
             CoordinatorError::Database(AnalyticsError::Conflict(message)) => {
                 Self::new(StatusCode::CONFLICT, "idempotency_conflict", message)
             }
+            CoordinatorError::Database(AnalyticsError::SchemaValidation(message)) => {
+                Self::new(StatusCode::BAD_REQUEST, "schema_validation_failed", message)
+            }
+            CoordinatorError::Database(AnalyticsError::SchemaIncompatible(message)) => {
+                Self::new(StatusCode::CONFLICT, "schema_incompatible", message)
+            }
+            CoordinatorError::Database(AnalyticsError::SchemaConflict(message)) => {
+                Self::new(StatusCode::CONFLICT, "schema_version_conflict", message)
+            }
+            CoordinatorError::Database(AnalyticsError::SchemaLimit(message)) => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "schema_validation_limit",
+                message,
+            ),
             CoordinatorError::Database(_) => Self::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "database_error",
@@ -277,6 +292,7 @@ async fn admit(
         let permission = match request.uri().path() {
             "/v1/ingest" => Some(Permission::Ingest),
             "/v1/query" => Some(Permission::Read),
+            "/v1/schema" => Some(Permission::Deploy),
             _ => None,
         };
         if let Some(permission) = permission {
@@ -355,6 +371,22 @@ async fn query(
 ) -> Result<Json<crate::QueryResult>, ApiError> {
     let Json(query) = body.map_err(ApiError::invalid_json)?;
     Ok(Json(state.owner.query(tenant, query).await?))
+}
+
+async fn schema_status(
+    State(state): State<Arc<ServerState>>,
+    Extension(tenant): Extension<TenantContext>,
+) -> Result<Json<crate::SchemaStatus>, ApiError> {
+    Ok(Json(state.owner.schema_status(tenant).await?))
+}
+
+async fn deploy_schema(
+    State(state): State<Arc<ServerState>>,
+    Extension(tenant): Extension<TenantContext>,
+    body: Result<Json<crate::SchemaDeployment>, JsonRejection>,
+) -> Result<Json<crate::SchemaReceipt>, ApiError> {
+    let Json(request) = body.map_err(ApiError::invalid_json)?;
+    Ok(Json(state.owner.deploy_schema(tenant, request).await?))
 }
 
 async fn subscribe(

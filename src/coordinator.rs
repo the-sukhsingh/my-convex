@@ -11,8 +11,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::model::{encode_batch, validate_identifier};
 use crate::{
-    AnalyticsError, Engine, Event, IngestReceipt, QueryResult, Subscription, TenantContext,
-    TimeseriesQuery,
+    AnalyticsError, Engine, Event, IngestReceipt, QueryResult, SchemaDeployment, SchemaReceipt,
+    SchemaStatus, Subscription, TenantContext, TimeseriesQuery,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -30,6 +30,15 @@ pub enum CoordinatorError {
 type Reply<T> = oneshot::Sender<Result<T, AnalyticsError>>;
 
 enum Command {
+    DeploySchema {
+        tenant: TenantContext,
+        request: SchemaDeployment,
+        reply: Reply<SchemaReceipt>,
+    },
+    SchemaStatus {
+        tenant: TenantContext,
+        reply: Reply<SchemaStatus>,
+    },
     Ingest {
         tenant: TenantContext,
         id: String,
@@ -143,6 +152,28 @@ impl Coordinator {
         .await
     }
 
+    pub async fn deploy_schema(
+        &self,
+        tenant: TenantContext,
+        request: SchemaDeployment,
+    ) -> Result<SchemaReceipt, CoordinatorError> {
+        request.validate()?;
+        self.dispatch(|reply| Command::DeploySchema {
+            tenant,
+            request,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn schema_status(
+        &self,
+        tenant: TenantContext,
+    ) -> Result<SchemaStatus, CoordinatorError> {
+        self.dispatch(|reply| Command::SchemaStatus { tenant, reply })
+            .await
+    }
+
     pub async fn subscribe(
         &self,
         tenant: TenantContext,
@@ -216,6 +247,27 @@ fn run_owner(
     let mut finished = None;
     while let Some(command) = receiver.blocking_recv() {
         match command {
+            Command::DeploySchema {
+                tenant,
+                request,
+                reply,
+            } => {
+                if reply.is_closed() {
+                    continue;
+                }
+                let result = engine.deploy_schema(&tenant, &request);
+                if let Ok(receipt) = &result
+                    && !receipt.replayed
+                {
+                    commits.send_replace(receipt.commit_id.clone());
+                }
+                let _ = reply.send(result);
+            }
+            Command::SchemaStatus { tenant, reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(engine.schema_status(&tenant));
+                }
+            }
             Command::Ingest {
                 tenant,
                 id,
