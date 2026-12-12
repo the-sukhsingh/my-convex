@@ -1,0 +1,9 @@
+{
+  "extends": "./packages/sdk/tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": ".",
+    "declaration": false
+  },
+  "include": ["packages/sdk/tests/types.ts", "examples/**/*.ts"]
+}

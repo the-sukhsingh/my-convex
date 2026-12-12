@@ -1,0 +1,17 @@
+{
+  "name": "@analytics-db/sdk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Typed event schemas and reactive client for the self-hosted analytics database",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./values": { "types": "./dist/values.d.ts", "import": "./dist/values.js" },
+    "./server": { "types": "./dist/functions.d.ts", "import": "./dist/functions.js" },
+    "./react": { "types": "./dist/react.d.ts", "import": "./dist/react.js" }
+  },
+  "peerDependencies": { "react": "^19.2.0" },
+  "peerDependenciesMeta": { "react": { "optional": true } },
+  "files": ["dist"],
+  "engines": { "node": ">=22.15" }
+}
