@@ -1,0 +1,171 @@
+# Analytics server protocol, version 1
+
+This is the fixed event-ingestion and minute-series API around the Rust core. It does not deploy TypeScript functions, execute SQL supplied by clients, or implement a general Convex-compatible protocol.
+
+## Start locally
+
+Generate an authentication file without printing its key. The command creates missing parent directories and refuses to overwrite an existing file:
+
+```powershell
+cargo run --bin analytics-db-server -- init-auth data/auth.json my-project
+$env:ANALYTICS_AUTH_FILE = (Resolve-Path data/auth.json).Path
+cargo run --bin analytics-db-server -- data/analytics.duckdb 127.0.0.1:3210
+```
+
+The generated file contains one 256-bit random token, represented by 64 hexadecimal characters. It grants `read` and `ingest` for the specified tenant. The generator uses mode 0600 on Unix; Windows inherits the destination directory's ACL, which the operator must restrict. Authentication files in `data/` are excluded from Git.
+
+The server requires `ANALYTICS_AUTH_FILE`. It binds to `127.0.0.1:3210` unless a different numeric socket address is provided. `ANALYTICS_QUEUE_CAPACITY` sets the command queue size, from 1 to 1024, default 64. Create the database's parent directory before starting if it differs from the generated authentication directory.
+
+Use TLS termination and connection/header/write timeout limits at a reverse proxy for remote deployment. Built-in limits cover request processing and upgraded WebSockets; they do not bound every raw TCP connection lifetime. Docker packaging and production deployment hardening are still pending.
+
+## Credentials and origins
+
+The startup JSON has this shape. The placeholder is intentionally too short to be a valid credential; use generated keys:
+
+```json
+{
+  "keys": [
+    {"token":"<GENERATED_TOKEN>","tenantId":"my-project","permissions":["read","ingest"]}
+  ],
+  "allowedOrigins": ["http://localhost:5173"]
+}
+```
+
+Keys are opaque API keys, not user sessions or JWTs. Each is scoped to exactly one tenant. `ingest` can append events; `read` can query and subscribe. Provision separate write-only collector and read-only dashboard keys where appropriate. A read key grants access to the configured tenant's analytics and belongs only in authorized clients.
+
+Keys must be 32–256 non-whitespace ASCII characters. Configuration rejects duplicate tokens, empty scopes, unknown fields, and invalid origins. The file is limited to 1 MiB, 256 keys, and 64 origins. After parsing, the authorization layer retains SHA-256 digests and compares them in constant time. The process does not log credentials or accept credentials in query parameters.
+
+Restart the server to rotate or revoke keys or change allowed origins. The file is not watched for live updates. Graceful restart closes old WebSocket sessions and new sessions authenticate against the new configuration.
+
+Browser origins must match an allowed `http://host[:port]` or `https://host[:port]` exactly, without a trailing slash. The generated configuration initially allows no browser origins. Clients without an Origin header, such as native SDKs, still require a valid key. Origin checks are not a substitute for authentication.
+
+Allowed-origin preflight uses `GET, POST, OPTIONS` and `Authorization, Content-Type`. Responses use `Cache-Control: no-store` and `Vary: Origin`. No cookie authentication or wildcard origins are used.
+
+## HTTP API
+
+| Method and path | Authorization | Result |
+| --- | --- | --- |
+| `GET /health` | None | Shutdown-aware process/owner availability and protocol version |
+| `POST /v1/ingest` | Bearer key with `ingest` | Durable ingestion receipt |
+| `POST /v1/query` | Bearer key with `read` | One snapshot of the minute-series query |
+| `GET /v1/subscribe` | First WebSocket message with `read` | See below |
+
+HTTP data routes authenticate before parsing JSON. Tenant identity comes solely from the credential, never a request field or `X-Tenant-ID` header.
+
+### Ingestion
+
+```json
+{
+  "requestId":"batch-1",
+  "events":[
+    {"eventId":"event-1","subjectId":"user-1","event":"purchase","eventTimeMs":65000,"amountMicros":"9990000","properties":{}}
+  ]
+}
+```
+
+Use `Authorization: Bearer <token>` and `Content-Type: application/json`. The entire HTTP body is limited to 1 MiB. The core additionally enforces 10,000 events and 1 MiB of canonical event JSON; omitted defaults can increase canonical size. Unknown envelope or event fields are rejected.
+
+Success is HTTP 200 with the existing core receipt:
+
+```json
+{"commitId":"1","inserted":1,"duplicates":0,"replayed":false}
+```
+
+A response follows native commit, including source events, rollups, request receipt, commit sequence, and journal. Repeating the same request ID and canonical ordered batch returns the original receipt with `replayed: true`. Conflicting request or event IDs reject the complete batch with HTTP 409.
+
+### Query
+
+```json
+{"fromMs":0,"toMs":120000,"event":"purchase"}
+```
+
+`event` is optional. The range is UTC, minute-aligned, half open, and at most 31 days. Results are sparse minute buckets ordered by minute and event. Amounts and counts are exact decimal strings. More than 10,000 result rows is an error, not truncation. See the [core contract](api-contract.md) for details.
+
+```json
+{
+  "freshThroughCommit":"1",
+  "rows":[{"bucketStartMs":60000,"event":"purchase","count":"1","totalAmountMicros":"9990000"}]
+}
+```
+
+### Errors and retry behavior
+
+Data-route errors use an `error` object with a stable code and a human-readable message. Clients should branch on code/status, not message text. Unknown routes and invalid HTTP/WebSocket handshakes can use framework error responses.
+
+| HTTP status | Meaning |
+| --- | --- |
+| 400 | Invalid JSON, query, batch, or protocol input |
+| 401 | Missing/invalid key, with `WWW-Authenticate: Bearer` |
+| 403 | Missing permission or disallowed Origin |
+| 409 | Idempotency conflict |
+| 413 | HTTP body exceeds 1 MiB |
+| 503 | Queue/concurrency limit or shutdown, with `Retry-After: 1` |
+| 504 | Request deadline expired; write outcome can be unknown |
+| 500 | Database failure; internal storage details are redacted |
+
+On timeout or lost response, retry a write with the **same request ID and same events**. Cancelling a queued request skips it before execution when possible. A request already executing is allowed to commit, updates subscriptions, and preserves its receipt even if the caller has disconnected. A timeout is not evidence of rollback.
+
+## WebSocket API
+
+Connect to `/v1/subscribe` without URL query parameters. Browser WebSocket APIs cannot generally set Authorization headers, so authentication is the first text message:
+
+```json
+{"type":"subscribe","protocolVersion":1,"token":"<READ_KEY>","query":{"fromMs":0,"toMs":120000}}
+```
+
+The first message must arrive within five seconds by default. It must fit in 8 KiB, use protocol version 1, and carry a key with `read`. Invalid authentication/handshake input receives an error and closes the connection. Each connection carries one fixed query; reconnect to change its arguments.
+
+Initial state and every reconnect use a full reset snapshot:
+
+```json
+{"type":"snapshot","protocolVersion":1,"reset":true,"result":{"freshThroughCommit":"1","rows":[]}}
+```
+
+Relevant committed events, including late events, trigger replacement results:
+
+```json
+{"type":"update","protocolVersion":1,"result":{"freshThroughCommit":"2","rows":[]}}
+```
+
+An unrelated or duplicate-only commit can advance the proven visibility point without changing rows:
+
+```json
+{"type":"advance","protocolVersion":1,"freshThroughCommit":"3"}
+```
+
+Clients replace rows on snapshot/update; they do not append or add counts. On advance, keep the rows and update the visibility point. Commit IDs are decimal strings; compare them as integers, not lexicographically. They order database visibility, not event time or event-time completeness. A write becomes reflected once the relevant subscription reaches its receipt's commit ID.
+
+The server coalesces commit notifications and queries the durable journal after the subscription cursor. It creates the notification receiver before initial evaluation and consumes each notification version before refreshing, so commits during initial evaluation or refresh remain discoverable. Each returned result and its commit ID come from one native snapshot.
+
+Client reconnect must open a new socket and resubmit the query and credential. Version 1 has no resumable delta cursor: `reset: true` replaces any prior connection's baseline, including after a restored database. Separate WebSocket connections do not yet provide a shared snapshot group or shared query execution.
+
+The server sends Ping frames every 20 seconds by default. Browsers answer these automatically. A client that does not respond is disconnected. Sends have a five-second deadline and bounded buffers; a slow or disconnected client resynchronizes with a fresh snapshot. Outgoing JSON is capped at 4 MiB; oversized results produce `result_too_large` and Close 1009. Shutdown sends Close 1001; policy errors normally close with 1008, server errors with 1011.
+
+## Scheduling and current limits
+
+- After startup, one named owner thread executes all request-driven engine operations. Async network handlers never directly access a native connection.
+- The bounded owner queue uses immediate admission and returns overload errors instead of adding unlimited waiters.
+- Reads and subscription refreshes currently share the owner queue with writes. This preserves straightforward ordering but lets a slow read delay ingestion. A separate bounded read pool is future work.
+- Default active HTTP request work is limited to 32 and upgraded WebSocket sessions to 64, including unauthenticated sessions.
+- The HTTP/body-processing deadline is 10 seconds. Subscription evaluation also has a deadline. Native work already started is not forcibly interrupted by these deadlines.
+- Snapshot objects remain inside synchronous owner commands and are dropped before replying; the transport does not hold native snapshots across socket waits.
+- Shutdown stops admission, closes WebSocket tasks, drains accepted live commands, closes DuckDB, and joins the owner thread.
+
+The daemon handles Ctrl+C and has a Unix SIGTERM path. Linux execution remains a separate validation gate; the current development checks run on Windows.
+
+The journal, receipts, and raw events are still retained indefinitely. Per-key rate limits, distributed coordination, query caches, persisted subscriptions, TypeScript function deployment, funnels/retention, and production benchmark claims remain outside this increment.
+
+## PowerShell HTTP example
+
+Run in another terminal while the server is running. Assigning the token to a variable keeps it out of process arguments and command output:
+
+```powershell
+$token = (Get-Content -Raw data/auth.json | ConvertFrom-Json).keys[0].token
+$headers = @{ Authorization = "Bearer $token" }
+$body = @{
+  requestId = "example-batch-1"
+  events = @(@{ eventId = "example-event-1"; subjectId = "example-user"; event = "purchase"; eventTimeMs = 65000; amountMicros = "9990000" })
+} | ConvertTo-Json -Depth 5 -Compress
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:3210/v1/ingest -Headers $headers -ContentType application/json -Body $body
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:3210/v1/query -Headers $headers -ContentType application/json -Body '{"fromMs":0,"toMs":120000}'
+```

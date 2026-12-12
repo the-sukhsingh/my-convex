@@ -1,8 +1,8 @@
 # Reactive analytics database
 
-An early Rust/DuckDB prototype of a self-hostable analytical database with a Convex-inspired TypeScript workflow. The product API and TypeScript runtime are still planned; the first implemented slice is a local Rust library and CLI.
+An early Rust/DuckDB prototype of a self-hostable analytical database with a Convex-inspired TypeScript workflow. It includes a local core/CLI and an authenticated HTTP/WebSocket server for event batches and live minute-series queries. TypeScript schemas, function deployment, and the generated SDK are still planned.
 
-Read the [system design](docs/system-design.md), [implemented core contract](docs/api-contract.md), and [implementation status](docs/implementation-status.md).
+Read the [system design](docs/system-design.md), [core contract](docs/api-contract.md), [server protocol](docs/server-protocol.md), and [implementation status](docs/implementation-status.md).
 
 ## Requirements
 
@@ -59,8 +59,18 @@ cargo run --release --bin benchmark -- 100000 1000 data/benchmark.duckdb
 
 Arguments are event count, batch size, and optional database path. Use a fresh database. The benchmark interleaves batches with one reactive query and checks the final event count. It reports throughput and commit percentiles, but it does not establish concurrent production capacity or crash durability.
 
+## Run the server
+
+```powershell
+cargo run --bin analytics-db-server -- init-auth data/auth.json my-project
+$env:ANALYTICS_AUTH_FILE = (Resolve-Path data/auth.json).Path
+cargo run --bin analytics-db-server -- data/analytics.duckdb 127.0.0.1:3210
+```
+
+The generated key is saved to the ignored data directory, never printed, and grants read/ingest for `my-project`. The command refuses to overwrite an existing key file. See the [protocol guide](docs/server-protocol.md) for scoped keys, HTTP examples, allowed browser origins, WebSocket authentication, limits, and graceful shutdown. Default access is loopback; remote deployment needs TLS and proxy connection limits.
+
 ## Current boundaries
 
-Implemented: atomic batches, tenant-scoped event/request deduplication, exact minute count/sum rollups, pinned snapshots, durable journal invalidation, a local subscription primitive, and CLI commands.
+Implemented: atomic batches, tenant-scoped event/request deduplication, exact minute count/sum rollups, pinned snapshots, durable journal invalidation, a bounded database-owner queue, scoped API keys, HTTP ingestion/query endpoints, WebSocket updates/reconnect snapshots, and local CLI commands.
 
-Pending: HTTP/WebSocket transport, authorization, TypeScript schemas and generated SDK, sandboxed functions, funnels, retention queries, deletion/TTL jobs, bounded replay, query caching, mixed-workload benchmarks, and Docker packaging.
+Pending: TypeScript schemas and generated SDK, user-session authentication, sandboxed functions, funnels, retention queries, deletion/TTL jobs, bounded journal replay, query caching/sharing, parallel read scheduling, mixed-workload benchmarks, and Docker packaging.
