@@ -4,7 +4,7 @@ Updated: 12 December 2026.
 
 ## Current milestone
 
-The durable engine now has a fixed authenticated HTTP/WebSocket transport and a bounded database-owner queue. Rust uses DuckDB 1.4.4 compiled from bundled native sources. The TypeScript schema/SDK and JavaScript function runtime remain subsequent milestones. See [server protocol version 1](server-protocol.md).
+The durable engine has a fixed authenticated HTTP/WebSocket transport, a bounded database-owner queue, and an initial TypeScript schema/SDK with optional React hooks. Rust uses DuckDB 1.4.4 compiled from bundled native sources. Authoritative server schema deployment and the isolated JavaScript function runtime remain subsequent milestones. See the [server protocol](server-protocol.md) and [TypeScript guide](typescript-sdk.md).
 
 Implemented:
 
@@ -22,6 +22,11 @@ Implemented:
 - HTTP ingestion/query routes, JSON errors, body/deadline limits, and exact browser-origin checks.
 - WebSocket authentication deadlines, connection limits, live updates, visibility advances, reconnect reset snapshots, and shutdown signals.
 - An authentication-file generator that uses OS randomness, never prints keys, and refuses overwrites.
+- Strict immutable TypeScript validators, event-specific property inference, and informational schema descriptors.
+- Named typed query/mutation references binding existing operations, without a code-generation or handler-deployment step.
+- An ESM HTTP/WebSocket client with exact bigint boundaries, explicit mutation request IDs, bounded messages, cancellation, and reset-based reconnect.
+- Optional React provider, query/state/mutation hooks, skip behavior, and lifecycle-owned subscriptions.
+- A typechecked product-analytics example and end-to-end SDK tests against the native server.
 
 ## Validation
 
@@ -36,6 +41,16 @@ Validated on Windows x86_64 with Rust 1.89.0 and the MSVC target:
 - A separate executable smoke check generated a temporary key, launched the actual daemon on an ephemeral loopback port, loaded its scoped configuration, and verified HTTP ingestion/replay/query. The temporary daemon, key, and log were removed afterwards.
 
 Windows compilation reported nonfatal incremental-cache hard-link failures and copied those artifacts instead. Tests and Clippy still exited successfully. CLI binaries have no empty duplicate test harnesses; executable behavior remains covered by integration/smoke checks.
+
+TypeScript increment validated on Node 22.16.0, npm 11.7.0, TypeScript 5.9.3, and React 19.2.0:
+
+- `npm test`: strict package/declaration build, typechecked example, expected compile-time rejection cases, and 24 passing runtime tests.
+- SDK tests cover immutable schemas, event-specific validation, exact integer wire values, unsafe response rejection, request identity, cancellation, error redaction, reconnect/reset, visibility ordering, callback isolation, and React Strict Mode/skip/argument-change cleanup.
+- `npm run test:server`: the parent integration test and five subtests passed against the actual Rust daemon. Verified initial/live snapshots, exact amounts, idempotency/conflicts, duplicate-only advances, late events, credential scope/tenant isolation, and reconnect after a reset in-memory server restart. Temporary processes and credentials are cleaned up.
+- `npm pack --workspace @analytics-db/sdk --dry-run --json`: the local package includes only its manifest and built ESM/declaration files, with no credentials or tests. Build output remains ignored in Git.
+- The Rust regression suite was rerun after adding the SDK: all 35 tests passed. The prior Clippy/format validation applies to the unchanged Rust source.
+
+The React renderer fixture emits its upstream deprecation notice. A browser DOM/hydration run, Linux validation, load testing, and published-package compatibility remain pending; passing Node/lifecycle tests does not establish those results. The SDK is currently a private local workspace package, not an npm release.
 
 The 1-million, 10-million, and 100-million-event workloads, concurrent capacity targets, Linux build, and engine comparison have not been validated.
 
@@ -66,7 +81,9 @@ Bundled DuckDB's file-lock diagnostics required linking the Windows Restart Mana
 
 ## Important limits
 
-This is a server prototype with scoped static API keys, not application user sessions. The generated development key grants read/ingest for one tenant. Credential rotation requires restart. There is no TypeScript schema/SDK, sandbox, arbitrary query compiler, funnel/retention operator, or operator dashboard yet.
+This is a server prototype with scoped static API keys, not application user sessions. The generated development key grants read/ingest for one tenant. Credential rotation requires restart. There is no sandbox, general query compiler, funnel/retention operator, or operator dashboard yet.
+
+TypeScript schemas validate SDK calls locally; direct protocol callers can ingest other event/property shapes. Schema JSON is informational and is not an enforced server catalog or migration mechanism. Query/mutation references bind the existing fixed operations and do not upload or execute handlers. Named API types flow through imports rather than generated files. The single declared `events` table does not create new physical tables, typed columns, or indexes. These are explicit implementation limits against the full developer contract in the design.
 
 Events, receipts, and journal entries are retained indefinitely. Deletion and retention are not implemented, and manual truncation would break the contract. The server drops native snapshots before replying, but native database execution/memory limits and low-level snapshot lifetimes are not forcibly enforced. A response timeout does not cancel an already executing native transaction.
 
@@ -79,5 +96,5 @@ The current staged conflict/deduplication queries need large-dataset profiling. 
 1. Extend unclean-exit recovery testing to termination during I/O, and validate snapshot lifetime limits and large-table deduplication behavior.
 2. Profile the server path and introduce bounded parallel reads and fair admission before making throughput/freshness claims.
 3. Extend subscription groups, shared execution, stalled-client stress tests, and resumable replay after defining journal retention.
-4. Introduce the TypeScript schema/validator contract and client bindings over the versioned transport without executing untrusted JavaScript in the server process.
+4. Add a server-owned schema catalog, deployment/versioning/compatibility checks, and validation inside the coordinator before typed columns, indexes, or isolated application functions. Extend React validation to real browser rendering/hydration.
 5. Expand the benchmark to skewed tenants, concurrent reads, more views, and larger retained datasets before making the final engine decision.

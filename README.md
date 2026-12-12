@@ -1,8 +1,8 @@
 # Reactive analytics database
 
-An early Rust/DuckDB prototype of a self-hostable analytical database with a Convex-inspired TypeScript workflow. It includes a local core/CLI and an authenticated HTTP/WebSocket server for event batches and live minute-series queries. TypeScript schemas, function deployment, and the generated SDK are still planned.
+An early Rust/DuckDB prototype of a self-hostable analytical database with a Convex-inspired TypeScript workflow. It includes an authenticated HTTP/WebSocket server, typed event schemas, query/mutation references, a reactive TypeScript SDK, and optional React hooks. Server-side schema deployment and isolated function execution remain future work.
 
-Read the [system design](docs/system-design.md), [core contract](docs/api-contract.md), [server protocol](docs/server-protocol.md), and [implementation status](docs/implementation-status.md).
+Read the [system design](docs/system-design.md), [core contract](docs/api-contract.md), [server protocol](docs/server-protocol.md), [TypeScript guide](docs/typescript-sdk.md), and [implementation status](docs/implementation-status.md).
 
 ## Requirements
 
@@ -71,6 +71,19 @@ The generated key is saved to the ignored data directory, never printed, and gra
 
 ## Current boundaries
 
-Implemented: atomic batches, tenant-scoped event/request deduplication, exact minute count/sum rollups, pinned snapshots, durable journal invalidation, a bounded database-owner queue, scoped API keys, HTTP ingestion/query endpoints, WebSocket updates/reconnect snapshots, and local CLI commands.
+Implemented: atomic batches, tenant-scoped event/request deduplication, exact minute count/sum rollups, pinned snapshots, durable journal invalidation, a bounded database-owner queue, scoped API keys, HTTP ingestion/query endpoints, WebSocket updates/reconnect snapshots, local CLI commands, typed SDK validation/references, and React query/mutation hooks.
 
-Pending: TypeScript schemas and generated SDK, user-session authentication, sandboxed functions, funnels, retention queries, deletion/TTL jobs, bounded journal replay, query caching/sharing, parallel read scheduling, mixed-workload benchmarks, and Docker packaging.
+Pending: deployed/enforced schema catalogs, generated function deployment, user-session authentication, sandboxed functions, funnels, retention queries, deletion/TTL jobs, bounded journal replay, query caching/sharing, parallel read scheduling, mixed-workload benchmarks, and Docker packaging.
+
+## TypeScript development
+
+With Node 22.15 or newer:
+
+```sh
+npm ci --ignore-scripts
+npm test
+cargo build --locked --bin analytics-db-server
+npm run test:server
+```
+
+The [typechecked example](examples/product-analytics.ts) defines event properties, named `mutation`/`query` references, typed calls, and a live listener. The [SDK guide](docs/typescript-sdk.md) covers the React `useQuery`/`useMutation` API, exact bigint values, retry identities, and reconnect semantics. Schema validation currently runs in the SDK; it does not deploy a server schema or execute application JavaScript.
