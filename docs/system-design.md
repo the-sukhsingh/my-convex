@@ -143,9 +143,11 @@ Subject identity is scoped to a tenant. The MVP accepts a stable application-pro
 
 ### Implemented first slice and deviations
 
-The initial SDK declares a single `events` table with event-name-specific property validators. Named `mutation({ schema })` and `query({ schema, event? })` references bind existing ingestion and minute-series operations. Ordinary TypeScript imports infer argument/result types without generation. It includes framework-neutral subscriptions and optional React hooks.
+The SDK declares a single `events` table with event-name-specific property validators. Named `mutation({ schema })` and `query({ schema, event? })` references bind existing ingestion and minute-series operations. Ordinary TypeScript imports infer argument/result types without generation. It includes framework-neutral subscriptions and optional React hooks. `deploySchema` now validates existing events and activates a durable tenant schema; every new ingestion path enforces that catalog inside its write transaction.
 
-These declarations are validated by the SDK and can be described as JSON, but are not a deployed, authoritative catalog. Direct protocol callers still receive only the server's existing envelope validation; SDK schemas are not a security boundary. There are no uploaded handlers, new physical typed columns, mutable dimension tables, schema/index backfills, general plans, or retained-schema migrations yet. Server-owned catalog deployment and isolated function execution remain required to reach the full contract below. This narrower implementation is documented in the [SDK guide](typescript-sdk.md), rather than presented as completion of Phase 2.
+Catalog deployments use a separate tenant-scoped administrative permission, expected-version comparison, durable idempotency receipts, and atomic schema/commit/journal writes through the coordinator. Physical format 1 upgrades additively to 2. This first implementation scans history synchronously with row/byte/work/time gates; it can delay the shared owner queue and fails safely when limits are reached. It does not implement the background staging/backfill system proposed below. Schemas are optional before first deployment, then enforced without a disable API.
+
+There are no uploaded handlers, new physical typed columns, mutable dimension tables, schema/index backfills, general plans, or data-rewriting migrations yet. Isolated function execution and broader deployment tooling remain required to reach the full contract below. See the [SDK guide](typescript-sdk.md) and [schema deployment contract](schema-deployment.md); the existing bounded implementation does not complete Phase 2.
 
 ### Full proposed contract
 
