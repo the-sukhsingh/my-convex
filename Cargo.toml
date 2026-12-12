@@ -6,6 +6,26 @@ rust-version = "1.89"
 publish = false
 description = "An experimental reactive analytical database core"
 
+# CLI behavior is covered by integration/smoke checks. Avoid linking a second
+# native DuckDB copy into an otherwise empty test harness for each binary.
+[[bin]]
+name = "analytics-db"
+path = "src/main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "analytics-db-server"
+path = "src/bin/analytics-db-server.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "benchmark"
+path = "src/bin/benchmark.rs"
+test = false
+bench = false
+
 [dependencies]
 axum = { version = "=0.8.9", features = ["ws"] }
 duckdb = { version = "=1.4.4", features = ["bundled"] }
