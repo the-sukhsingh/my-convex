@@ -1,6 +1,6 @@
 # Reactive analytics database
 
-An early Rust/DuckDB prototype of a self-hostable analytical database with a Convex-inspired TypeScript workflow. It includes an authenticated HTTP/WebSocket server, durable server-enforced event schemas, query/mutation references, a reactive TypeScript SDK, and optional React hooks. Isolated function execution remains future work.
+An early Rust/DuckDB prototype of a self-hostable analytical database with a Convex-inspired TypeScript workflow. It includes an authenticated HTTP/WebSocket server, durable server-enforced event schemas with background staged validation, query/mutation references, a reactive TypeScript SDK, and optional React hooks. Isolated function execution remains future work.
 
 Read the [system design](docs/system-design.md), [core contract](docs/api-contract.md), [server protocol](docs/server-protocol.md), [TypeScript guide](docs/typescript-sdk.md), [schema deployment guide](docs/schema-deployment.md), and [implementation status](docs/implementation-status.md).
 
@@ -73,7 +73,7 @@ The generated operator key is saved to the ignored data directory, never printed
 
 Implemented: atomic batches, tenant-scoped event/request deduplication, exact minute count/sum rollups, pinned snapshots, durable journal invalidation, a bounded database-owner queue, scoped API keys, HTTP ingestion/query/schema endpoints, WebSocket updates/reconnect snapshots, local CLI commands, typed SDK validation/references, server schema deployment/compatibility checks, and React query/mutation hooks.
 
-Pending: background staged schema validation and data migrations, generated function deployment, user-session authentication, sandboxed functions, funnels, retention queries, deletion/TTL jobs, bounded journal replay, query caching/sharing, parallel read scheduling, mixed-workload benchmarks, and Docker packaging.
+Pending: data/physical-index migrations, generated function deployment, user-session authentication, sandboxed functions, funnels, retention queries, deletion/TTL jobs, bounded journal replay, query caching/sharing, general parallel read scheduling, mixed-workload benchmarks, and Docker packaging.
 
 ## TypeScript development
 
@@ -86,4 +86,4 @@ cargo build --locked --bin analytics-db-server
 npm run test:server
 ```
 
-The [typechecked example](examples/product-analytics.ts) defines event properties, named `mutation`/`query` references, a separate deployment helper, typed calls, and a live listener. The [SDK guide](docs/typescript-sdk.md) covers React hooks, exact bigint values, retry identities, and reconnect semantics. Deploy with `admin.deploySchema(schema, { requestId, expectedVersion: 0n })` to enable authoritative validation. See the [deployment guide](docs/schema-deployment.md) for admin keys, existing-data checks, scan limits, and the automatic physical format-2 upgrade. Deployment sends data, not executable application JavaScript.
+The [typechecked example](examples/product-analytics.ts) defines event properties, named `mutation`/`query` references, a background deployment helper, typed calls, and a live listener. Submit `admin.stageSchema(schema, { requestId, expectedVersion: 0n })`, then wait and check for active state with `admin.waitForSchemaStage(requestId)`. The [staging guide](docs/staged-schema-validation.md) covers durable progress, concurrent ingestion, cancellation, scan budgets, and the automatic physical format-3 upgrade. The [SDK guide](docs/typescript-sdk.md) covers React hooks, exact bigint values, retry identities, and reconnect semantics. Deployment sends data, not executable application JavaScript.
