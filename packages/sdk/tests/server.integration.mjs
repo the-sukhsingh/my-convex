@@ -168,6 +168,32 @@ test("TypeScript schema and SDK work against real authenticated Rust HTTP/WebSoc
       error => error instanceof ApiError && error.code === "schema_version_conflict");
     assert.equal((await sdk.getSchema()).active.version, 2n);
   });
+  await t.test("staged deployment survives a lost admission response, activates live, and exposes safe failure/cancellation", async () => {
+    const evolved = defineSchema({ events: defineEventTable({ purchase: v.object({ plan: v.string(), sequence: v.int64(), coupon: v.optional(v.string()) }) }) });
+    const options = { requestId: "stage/../雪?", expectedVersion: 2n };
+    const lossy = new AnalyticsClient({ url, token, fetch: async (...input) => {
+      const response = await fetch(...input); await response.arrayBuffer(); throw new Error("lost staged admission");
+    } }); clients.push(lossy);
+    await assert.rejects(lossy.stageSchema(evolved, options), error => error instanceof TransportError && error.outcomeUnknown);
+    await sdk.stageSchema(evolved, options); // Same ID resumes the durable job, never starts another.
+    const done = await sdk.waitForSchemaStage(options.requestId, { pollIntervalMs: 5 });
+    assert.equal(done.state, "active");
+    assert.equal(done.receipt.version, 3n);
+    assert.equal(done.validatedEvents, 3n);
+    await waitFor(() => watched.getSnapshot().result.freshThroughCommit >= done.receipt.commitId);
+    for (const restricted of [reader, collector, other]) {
+      await assert.rejects(restricted.getSchemaStage(options.requestId), error => error instanceof ApiError && error.status === 403);
+    }
+    const bad = defineSchema({ events: defineEventTable({ purchase: v.object({ plan: v.number(), sequence: v.int64() }) }) });
+    await sdk.stageSchema(bad, { requestId: "failed-stage", expectedVersion: 3n });
+    const failed = await sdk.waitForSchemaStage("failed-stage", { pollIntervalMs: 5 });
+    assert.equal(failed.state, "failed");
+    assert.equal(failed.errorCode, "candidate_mismatch");
+    assert.equal((await sdk.getSchema()).active.version, 3n);
+    await sdk.stageSchema(evolved, { requestId: "cancel-stage", expectedVersion: 3n });
+    const cancelled = await sdk.cancelSchemaStage("cancel-stage");
+    assert(["active", "cancelled"].includes(cancelled.state)); // Activation may win the cancellation race.
+  });
   await t.test("server restart resets the baseline and the existing watch reconnects", async () => {
     const address = daemon.address;
     await daemon.stop();

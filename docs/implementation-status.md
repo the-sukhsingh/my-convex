@@ -4,7 +4,7 @@ Updated: 12 December 2026.
 
 ## Current milestone
 
-The durable engine has authenticated HTTP/WebSocket transport, a bounded database-owner queue, server-enforced schema deployment, and a TypeScript SDK with optional React hooks. Rust uses DuckDB 1.4.4 compiled from bundled native sources. Background staged validation and isolated JavaScript function execution remain subsequent milestones. See the [server protocol](server-protocol.md), [TypeScript guide](typescript-sdk.md), and [schema deployment contract](schema-deployment.md).
+The durable engine has authenticated transport, a bounded mutation owner, server-enforced schemas with resumable background validation, and a TypeScript SDK with optional React hooks. Rust uses DuckDB 1.4.4 compiled from bundled native sources. Isolated JavaScript function execution remains a subsequent milestone. See the [server protocol](server-protocol.md), [TypeScript guide](typescript-sdk.md), [schema deployment contract](schema-deployment.md), and [staging contract](staged-schema-validation.md).
 
 Implemented:
 
@@ -28,14 +28,17 @@ Implemented:
 - Optional React provider, query/state/mutation hooks, skip behavior, and lifecycle-owned subscriptions.
 - A typechecked product-analytics example and end-to-end SDK tests against the native server.
 - Durable tenant schema versions, expected-version checks, deployment receipts, compatibility scans, and server enforcement on every new ingestion path.
-- Atomic schema activation/commit/journal writes, subscription visibility advances, and an additive physical format-1 to format-2 migration.
+- Atomic schema activation/commit/journal writes, subscription visibility advances, and transactional physical format-1/2 to format-3 upgrades.
 - SDK `deploySchema`/`getSchema` operations and a separate trusted deployment example.
+- Durable staged jobs, a bounded separate native reader, checkpointed baseline validation, automatic resume, cancellation, and transactional forward checks on concurrent ingestion.
+- SDK stage/status/cancel/wait methods with exact bigint counters and cancellation of polling independently from server execution.
+- Companion ingestion commit markers written atomically with new event batches; no whole-deployment 100,000-row cap on the staged path.
 
 ## Validation
 
 Validated on Windows x86_64 with Rust 1.89.0 and the MSVC target:
 
-- `cargo test --locked --offline -j 4`: 48 tests passed (7 library tests, 20 core integration/harness tests, 9 schema integration/harness tests, and 12 live-server integration tests).
+- `cargo test --locked --offline -j 4`: 60 tests passed (15 library tests, 20 core integration/harness tests, 9 schema integration/harness tests, 13 live-server integration tests, and 3 staging integration/harness tests).
 - `cargo clippy --locked --offline --all-targets -j 4 -- -D warnings`: passed.
 - `cargo fmt --all --check`: passed.
 - The owner-queue tests cover overload rejection, cancelled queued writes, durable commit notifications, accepted-work draining, and notification closure when the owner stops.
@@ -43,17 +46,22 @@ Validated on Windows x86_64 with Rust 1.89.0 and the MSVC target:
 - Credential-generation tests verify key shape, non-disclosure to stdout/stderr, refusal to overwrite existing files, and Unix file-mode assertions when running on Unix.
 - Schema checks cover validator wire semantics, whole-batch rejection, tenant scope, history compatibility, concurrent/stale deployments, old-receipt replay, scan budgets, catalog rollback after injected failure, persistence/reopen, abrupt-exit WAL recovery, and migration preserving source/rollup/journal fixtures.
 - Loopback admin routes verify the separate deployment scope, raw HTTP validation, existing-data checks, expected-version conflicts, redacted errors, and schema-only visibility advances.
+- Staging tests cover inserts behind the cursor, duplicate page delivery, candidate failure with accepted active-valid ingestion, cancellation and competing publication, persisted cursor resume, and automatic resume after abrupt process exit.
+- A deterministic barrier test blocks the schema reader while proving ingestion and query completion. Rollback injection verifies source/marker/candidate-failure atomicity and final job/receipt/catalog publication.
+- A 100,001-event historical fixture validates through the staged path while genuine foreground ingestion continues; totals and historical progress are checked. Fixture generation uses native set operations and does not measure application ingestion throughput.
 - A separate executable smoke check generated a temporary key, launched the actual daemon on an ephemeral loopback port, loaded its scoped configuration, and verified HTTP ingestion/replay/query. The temporary daemon, key, and log were removed afterwards.
 
 Windows compilation reported nonfatal incremental-cache hard-link failures and copied those artifacts instead. Tests and Clippy still exited successfully. CLI binaries have no empty duplicate test harnesses; executable behavior remains covered by integration/smoke checks.
 
 TypeScript increment validated on Node 22.16.0, npm 11.7.0, TypeScript 5.9.3, and React 19.2.0:
 
-- `npm test`: strict package/declaration build, typechecked example, expected compile-time rejection cases, and 27 passing runtime tests.
+- `npm test`: strict package/declaration build, typechecked example, expected compile-time rejection cases, and 32 passing runtime tests.
 - SDK tests cover immutable schemas, event-specific validation, exact integer wire values, unsafe response rejection, request identity, cancellation, error redaction, reconnect/reset, visibility ordering, callback isolation, and React Strict Mode/skip/argument-change cleanup.
-- `npm run test:server`: the parent integration test and seven subtests passed against the actual Rust daemon. Verified lost deployment/ingestion acknowledgments and receipt recovery, server enforcement through raw HTTP, schema evolution/conflicts, initial/live snapshots, exact amounts, duplicate-only advances, late events, credential scope/tenant isolation, and reconnect after a reset in-memory restart. Temporary processes and credentials are cleaned up; persistent/abrupt recovery is covered separately by Rust tests.
+- `npm run test:server`: the parent integration test and eight subtests passed against the actual Rust daemon. Verified lost staged/synchronous deployment and ingestion acknowledgments, job/receipt recovery, server enforcement through raw HTTP, schema evolution/conflicts, staged failure/cancellation, live visibility, exact amounts, late events, tenant scope, and reconnect after a reset in-memory restart. Temporary processes/credentials are cleaned up; persistent/abrupt recovery is covered separately by Rust tests.
 - The prior SDK package dry run included only its manifest and built ESM/declaration files, with no credentials or tests. Build output remains ignored in Git; package exports/packaging rules did not change in the schema increment.
-- Rust regression tests, Clippy, formatting, and the SDK type/runtime checks all passed for this schema increment. No new throughput or large-dataset deployment measurement is claimed.
+- Rust regression tests, Clippy, formatting, and SDK checks passed for the staging increment. The 100,001-row case is a correctness/concurrency smoke check, not a production capacity or throughput measurement.
+
+Recovery testing exposed a DuckDB WAL replay failure when altering the events table with its existing timestamp default. The format-3 migration instead creates a companion marker table and passes the existing abrupt-exit tests without a checkpoint workaround. The [staging guide](staged-schema-validation.md) records the storage tradeoff and related upstream report.
 
 The React renderer fixture emits its upstream deprecation notice. A browser DOM/hydration run, Linux validation, load testing, and published-package compatibility remain pending; passing Node/lifecycle tests does not establish those results. The SDK is currently a private local workspace package, not an npm release.
 
@@ -88,7 +96,9 @@ Bundled DuckDB's file-lock diagnostics required linking the Windows Restart Mana
 
 This is a server prototype with scoped static API keys, not application user sessions. The generated operator key now grants read/ingest/deploy for one tenant; existing key files retain their explicit permissions. Credential rotation requires restart. There is no sandbox, general query compiler, funnel/retention operator, or operator dashboard yet.
 
-Schemas are optional until first deployment, then enforced on all new ingestion paths. Each deployment checks stored events before atomic activation. Synchronous checks have hard limits of 100,000 events, 64 MiB property JSON, 2,000,000 validator visits, and five elapsed seconds checked between native queries/rows. They occupy the shared owner queue and cannot forcibly cancel native work. Larger deployments fail safely; no background staged validator or data-rewriting migration is implemented.
+Schemas are optional until first deployment, then enforced on new ingestion. The original synchronous checks retain their total 100,000-row/byte/work/time gates and occupy the owner. Background staging instead uses short read pages, immutable commit markers, and transactional live-write candidate checks; it has no total historical row/byte/time scan cap. It admits one validating job per tenant and 16 globally, with one separate reader. It is not a general analytics read pool or distributed scheduler.
+
+Staged pages have cooperative row/byte/work/time budgets, while native sort/join execution and memory remain unbounded by those budgets. Native cancellation, million-row staging performance, wide/skewed workloads, terminal-job cleanup, and data-rewriting migrations remain unimplemented/unverified. Shutdown can wait for an executing native page. Source rows must remain immutable until retention/deletion/correction are integrated with the staged baseline contract.
 
 Query/mutation references bind fixed operations and do not upload or execute handlers. Named API types flow through imports rather than generated files. The declared `events` table does not create new physical tables, typed columns, or indexes. Deployment/version records are retained indefinitely. These are explicit limits against the full developer contract.
 
@@ -103,5 +113,5 @@ The current staged conflict/deduplication queries need large-dataset profiling. 
 1. Extend unclean-exit recovery testing to termination during I/O, and validate snapshot lifetime limits and large-table deduplication behavior.
 2. Profile the server path and introduce bounded parallel reads and fair admission before making throughput/freshness claims.
 3. Extend subscription groups, shared execution, stalled-client stress tests, and resumable replay after defining journal retention.
-4. Extend schema deployment to background staged validation and compatible data/physical-column/index migrations, then isolated application functions. Extend React validation to real browser rendering/hydration.
+4. Profile and harden staged scheduling/cancellation/cleanup, then compatible data/physical-column/index migrations and isolated application functions. Extend React validation to real browser rendering/hydration.
 5. Expand the benchmark to skewed tenants, concurrent reads, more views, and larger retained datasets before making the final engine decision.
