@@ -4,9 +4,11 @@ Schemas are tenant-scoped, durable database state. Once a schema is deployed, ev
 
 Before a tenant's first deployment, ingestion remains schemaless at the property/event-name level, with the existing envelope and resource checks. This preserves existing deployments and the optional-schema workflow. There is no API to disable or remove enforcement after activation.
 
-The implementation follows the core [Convex schema validation behavior](https://docs.convex.dev/database/schemas): validate existing data before activating a schema and validate future writes. This first version uses bounded synchronous validation rather than a background staged-deployment service.
+The implementation follows the core [Convex schema validation behavior](https://docs.convex.dev/database/schemas): validate existing data before activating a schema and validate future writes. Use [background staged validation](staged-schema-validation.md) for large retained datasets. Bounded synchronous deployment remains supported for small datasets and compatibility.
 
 ## Deploy from TypeScript
+
+For background deployment, call `admin.stageSchema(schema, options)`, then `admin.waitForSchemaStage(options.requestId)` and check for `state === "active"`. The full [staging guide](staged-schema-validation.md) covers durable progress, cancellation, concurrent writes, and recovery. The following example uses the original bounded synchronous path:
 
 Keep a separate deployment key in trusted tooling. The credential must explicitly grant `deploy` for the target tenant. Existing read/ingest keys do not acquire deployment rights automatically. The current `init-auth` command generates an operator key with read, ingest, and deploy; narrow keys for collectors and dashboards must be provisioned separately in the authentication file. Restart to load changed key configuration.
 
@@ -27,7 +29,7 @@ try {
 }
 ```
 
-The [product analytics example](../examples/product-analytics.ts) exposes a `deployExample` helper separately from ordinary event collection. There is no automatic deployment on module import or frontend startup. The server receives a data-only JSON descriptor, not executable TypeScript.
+The [product analytics example](../examples/product-analytics.ts) exposes a background `deployExample` helper separately from ordinary event collection. There is no automatic deployment on module import or frontend startup. The server receives a data-only JSON descriptor, not executable TypeScript.
 
 Persist the exact request ID, expected version, and schema for retries. A timeout/lost response can occur after activation. Retry the identical request to recover its receipt. Fetching the new active version and silently replacing `expectedVersion` changes the request and is not an idempotent retry. The SDK does not auto-retry or overwrite a conflicting deployment.
 
@@ -35,7 +37,7 @@ Schema deployment and event ingestion have separate request-ID namespaces. All a
 
 ## Atomic activation and compatibility
 
-All deployments and ingestion requests run on the same bounded owner queue. A deployment:
+All publication and ingestion writes run on the same bounded owner queue. Background history reads use a separate native connection and a fixed commit baseline, with transactional forward checks for new writes. A synchronous deployment:
 
 1. Parses the supported schema language and checks request identity.
 2. Returns a previously committed matching deployment receipt, or rejects a reused ID with different content.
@@ -97,14 +99,14 @@ Descriptor format 1 supports the SDK's single immutable `events` table. Event de
 - At most 256 KiB canonical descriptor JSON; the overall HTTP body still has the 1 MiB cap.
 - A generic descriptor-tree guard additionally limits JSON depth to 80 and values to 16,384 before AST parsing.
 - Arrays have at most 10,000 elements. New-batch validation has a shared budget of 1,000,000 validator visits.
-- Existing-data validation allows at most 100,000 events, 64 MiB of property JSON, 2,000,000 validator visits, and a five-second elapsed budget, whichever is reached first.
+- Synchronous existing-data validation allows at most 100,000 events, 64 MiB of property JSON, 2,000,000 validator visits, and a five-second elapsed budget, whichever is reached first. These total limits do not apply to the staged path.
 
 Existing rows are read in keyset pages of 64. Time checks happen between native queries/rows; they do not interrupt a running native scan, enforce a native memory ceiling, or guarantee a five-second wall-clock response. Repeated native page queries and sorting still need large-table profiling. The owner queue is occupied during validation, so reads and ingestion can be delayed/rejected. These limits are hard prototype gates, not tested capacity targets. There is no sampling or successful partial validation.
 
-A deployment above these limits fails safely. Background staged validation, native cancellation, fair scheduling, scan sharing, and migration jobs are future work. The schema currently validates JSON properties; it does not create typed physical columns, indexes, dimension tables, retention rules, or executable functions. Unused old schema versions cannot currently be pruned.
+A synchronous deployment above these limits fails safely; submit a background job instead. Native cancellation, stronger scheduling guarantees, scan sharing, and data migration jobs remain future work. The schema currently validates JSON properties; it does not create typed physical columns, indexes, dimension tables, retention rules, or executable functions. Unused old schema versions cannot currently be pruned.
 
 ## Persistence upgrade and verification
 
-Opening a physical format-1 database performs an additive, atomic migration to format 2. It adds schema versions/receipts and a change-journal kind whose existing records default to `events`. Existing source, rollups, receipts, and commits remain intact. Take a coordinated backup before a persistent upgrade; an older binary must not reopen a format-2 database as writable format 1. No downgrade tool is implemented.
+Opening a physical format-1 or format-2 database upgrades it transactionally to format 3. Format 2 introduced schema versions/receipts and journal kinds; format 3 adds staged jobs and companion ingestion markers without rewriting source rows. Existing source, rollups, receipts, and commits remain intact. See the [staging guide](staged-schema-validation.md) for recovery constraints. Take a coordinated backup before a persistent upgrade; older binaries must not write format 3. No downgrade tool is implemented.
 
-Rust tests cover tenant isolation, direct ingestion enforcement, historical compatibility, malformed descriptors, canonical int64 properties, stale/concurrent deployments, idempotent replay, scan gates, injected failure after all catalog writes, reopen, abrupt process exit/WAL recovery, and a format-1 migration fixture. Loopback HTTP/SDK tests exercise authorization, raw-protocol bypass attempts, live visibility, compatible/incompatible replacements, and deliberately lost deployment acknowledgments. Linux operation, large-data deployment performance, background staging, and real browser hydration remain separate validation gates.
+Rust tests cover tenant isolation, direct ingestion enforcement, historical compatibility, malformed descriptors, canonical int64 properties, stale/concurrent deployments, idempotent replay, synchronous scan gates, injected failure after catalog writes, reopen, abrupt process exit/WAL recovery, and a format-1 migration fixture. Loopback HTTP/SDK tests exercise authorization, raw-protocol bypass attempts, live visibility, replacements, staged jobs, and lost acknowledgments. Linux operation, production large-data deployment performance, and real browser hydration remain separate validation gates.
