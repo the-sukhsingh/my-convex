@@ -6,7 +6,13 @@ This document describes the Rust engine API implemented in `src/`. Its fixed HTT
 
 One process owns a persistent DuckDB database. One `Engine` receives all writes serially through mutable access. Its native database connection is private. The server retains this ownership rule behind a bounded queue instead of opening independent writer engines.
 
-The low-level Rust API assumes a trusted caller. `TenantContext` alone is not proof of authentication, and the CLI remains a local administrative tool. The network server authenticates scoped keys, creates tenant contexts, and routes every engine operation through its bounded owner queue. There is no JavaScript function runtime, schema compiler, or retention worker yet.
+The low-level Rust API assumes a trusted caller. `TenantContext` alone is not proof of authentication, and the CLI remains a local administrative tool. The network server authenticates scoped keys, creates tenant contexts, and routes every engine operation through its bounded owner queue. There is no JavaScript function runtime, general analytical compiler, or retention worker yet.
+
+## Deployed event schemas
+
+`Engine::deploy_schema` and the coordinator's deployment operation validate a tenant's existing events, then atomically append its active schema version, deployment receipt, global commit ID, and `schema` journal entry. New ingestion requests validate against that active catalog in their own write transaction, before touching source or derived state. This applies to local CLI ingestion as well as network callers. An identical committed ingestion replay returns its original receipt first, without new writes.
+
+Before the first deployment, property/event-name ingestion is schemaless. Activation requires a stable deployment request ID and expected tenant schema version. Existing-data incompatibility, version conflict, malformed descriptors, or scan limits reject activation. Schema-only journal entries advance subscription visibility without generating event contributions or rerunning unchanged minute results. See the [schema deployment contract](schema-deployment.md) for the supported language, permissions, resource gates, persistence upgrade, and SDK calls.
 
 ## Ingestion
 
@@ -86,7 +92,7 @@ This is the engine primitive used by the server's push subscriptions. The primit
 
 ## Storage and recovery
 
-DuckDB is pinned to the 1.4.4 Rust package with bundled native sources. The native database and WAL provide recovery. The application journal supplies invalidation, not physical recovery. Schema version 1 is checked during open; future schema versions are rejected.
+DuckDB is pinned to the 1.4.4 Rust package with bundled native sources. The native database and WAL provide recovery. The application journal supplies invalidation, not physical recovery. Physical catalog format 1 is upgraded atomically to format 2 on open; unsupported formats are rejected. This physical format number is independent of each tenant's deployment version and the JSON descriptor format version.
 
 Normal reopening verifies persisted rollups, receipts, and journal entries. A subprocess test also exits without running Rust destructors, leaves an uncheckpointed WAL, and checks recovery plus a retry after the missing acknowledgment. Termination during I/O, disk-full behavior, storage-device durability, and backup/restore still need dedicated validation before production guarantees can be made.
 

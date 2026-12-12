@@ -2,7 +2,7 @@
 
 This is the fixed event-ingestion and minute-series API around the Rust core. It does not deploy TypeScript functions, execute SQL supplied by clients, or implement a general Convex-compatible protocol.
 
-The [TypeScript SDK](typescript-sdk.md) binds this protocol with typed declarations, exact bigint conversion, live subscriptions, and optional React hooks. Its property schemas are currently enforced locally by that SDK, not deployed to the Rust server.
+The [TypeScript SDK](typescript-sdk.md) binds this protocol with typed declarations, exact bigint conversion, live subscriptions, and optional React hooks. [Schema deployment](schema-deployment.md) activates durable, tenant-scoped enforcement in the server, including for raw HTTP ingestion.
 
 ## Start locally
 
@@ -14,7 +14,7 @@ $env:ANALYTICS_AUTH_FILE = (Resolve-Path data/auth.json).Path
 cargo run --bin analytics-db-server -- data/analytics.duckdb 127.0.0.1:3210
 ```
 
-The generated file contains one 256-bit random token, represented by 64 hexadecimal characters. It grants `read` and `ingest` for the specified tenant. The generator uses mode 0600 on Unix; Windows inherits the destination directory's ACL, which the operator must restrict. Authentication files in `data/` are excluded from Git.
+The generated file contains one 256-bit random operator token, represented by 64 hexadecimal characters. It grants `read`, `ingest`, and `deploy` for the specified tenant. The generator uses mode 0600 on Unix; Windows inherits the destination directory's ACL, which the operator must restrict. Authentication files in `data/` are excluded from Git. Existing key files are unchanged; grant deployment rights explicitly to a trusted operator key and restart to load configuration.
 
 The server requires `ANALYTICS_AUTH_FILE`. It binds to `127.0.0.1:3210` unless a different numeric socket address is provided. `ANALYTICS_QUEUE_CAPACITY` sets the command queue size, from 1 to 1024, default 64. Create the database's parent directory before starting if it differs from the generated authentication directory.
 
@@ -33,7 +33,7 @@ The startup JSON has this shape. The placeholder is intentionally too short to b
 }
 ```
 
-Keys are opaque API keys, not user sessions or JWTs. Each is scoped to exactly one tenant. `ingest` can append events; `read` can query and subscribe. Provision separate write-only collector and read-only dashboard keys where appropriate. A read key grants access to the configured tenant's analytics and belongs only in authorized clients.
+Keys are opaque API keys, not user sessions or JWTs. Each is scoped to exactly one tenant. `ingest` can append events; `read` can query and subscribe; `deploy` can inspect and replace the tenant's schema catalog. Deployment rights do not imply read or ingest rights. Provision separate collector, authorized dashboard, and trusted deployment keys. A read key grants access to the configured tenant's analytics and belongs only in authorized clients.
 
 Keys must be 32–256 non-whitespace ASCII characters. Configuration rejects duplicate tokens, empty scopes, unknown fields, and invalid origins. The file is limited to 1 MiB, 256 keys, and 64 origins. After parsing, the authorization layer retains SHA-256 digests and compares them in constant time. The process does not log credentials or accept credentials in query parameters.
 
@@ -50,6 +50,8 @@ Allowed-origin preflight uses `GET, POST, OPTIONS` and `Authorization, Content-T
 | `GET /health` | None | Shutdown-aware process/owner availability and protocol version |
 | `POST /v1/ingest` | Bearer key with `ingest` | Durable ingestion receipt |
 | `POST /v1/query` | Bearer key with `read` | One snapshot of the minute-series query |
+| `GET /v1/schema` | Bearer key with `deploy` | Current tenant schema and visibility point |
+| `POST /v1/schema` | Bearer key with `deploy` | Atomic schema validation/activation receipt |
 | `GET /v1/subscribe` | First WebSocket message with `read` | See below |
 
 HTTP data routes authenticate before parsing JSON. Tenant identity comes solely from the credential, never a request field or `X-Tenant-ID` header.
@@ -75,6 +77,8 @@ Success is HTTP 200 with the existing core receipt:
 
 A response follows native commit, including source events, rollups, request receipt, commit sequence, and journal. Repeating the same request ID and canonical ordered batch returns the original receipt with `replayed: true`. Conflicting request or event IDs reject the complete batch with HTTP 409.
 
+After the tenant's first schema deployment, a new request must match its active event names/property definitions. Validation occurs inside the coordinator's native write transaction and rejects the whole batch with `schema_validation_failed`; it cannot be bypassed through raw HTTP. Previously committed request replays recover their original receipts before schema validation. Before first deployment, event properties retain the earlier schemaless behavior.
+
 ### Query
 
 ```json
@@ -99,13 +103,16 @@ Data-route errors use an `error` object with a stable code and a human-readable 
 | 400 | Invalid JSON, query, batch, or protocol input |
 | 401 | Missing/invalid key, with `WWW-Authenticate: Bearer` |
 | 403 | Missing permission or disallowed Origin |
-| 409 | Idempotency conflict |
+| 409 | Idempotency or schema version/compatibility conflict |
 | 413 | HTTP body exceeds 1 MiB |
+| 422 | Schema validation scan/work limit reached; no new state committed |
 | 503 | Queue/concurrency limit or shutdown, with `Retry-After: 1` |
 | 504 | Request deadline expired; write outcome can be unknown |
 | 500 | Database failure; internal storage details are redacted |
 
 On timeout or lost response, retry a write with the **same request ID and same events**. Cancelling a queued request skips it before execution when possible. A request already executing is allowed to commit, updates subscriptions, and preserves its receipt even if the caller has disconnected. A timeout is not evidence of rollback.
+
+For schema deployment, retry the same request ID, expected version, and descriptor. The [deployment contract](schema-deployment.md) specifies `schema_version_conflict`, `schema_incompatible`, the deploy-only admin scope, history validation, and synchronous scan limits. A schema commit triggers subscription visibility advances while leaving minute rows unchanged.
 
 ## WebSocket API
 
@@ -155,7 +162,7 @@ The server sends Ping frames every 20 seconds by default. Browsers answer these 
 
 The daemon handles Ctrl+C and has a Unix SIGTERM path. Linux execution remains a separate validation gate; the current development checks run on Windows.
 
-The journal, receipts, and raw events are still retained indefinitely. Per-key rate limits, distributed coordination, query caches, persisted subscriptions, server schema catalogs, TypeScript function deployment, funnels/retention, and production benchmark claims remain outside this transport.
+The journal, schema versions, receipts, and raw events are still retained indefinitely. Per-key rate limits, distributed coordination, query caches, persisted subscriptions, background staged schema validation, TypeScript function deployment, funnels/retention, and production benchmark claims remain outside this transport.
 
 ## PowerShell HTTP example
 
