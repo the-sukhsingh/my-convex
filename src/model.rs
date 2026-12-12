@@ -127,6 +127,50 @@ pub(crate) fn validate_identifier(label: &str, value: &str) -> Result<(), Analyt
     Ok(())
 }
 
+/// Validate before queue admission, and bound serialization itself rather than
+/// allocating an arbitrarily large temporary payload before checking its size.
+pub(crate) fn encode_batch(events: &[Event]) -> Result<Vec<u8>, AnalyticsError> {
+    if events.is_empty() || events.len() > MAX_BATCH_ROWS {
+        return Err(AnalyticsError::InvalidInput(format!(
+            "batch must contain 1–{MAX_BATCH_ROWS} events"
+        )));
+    }
+    for event in events {
+        event.validate()?;
+    }
+    struct CappedBuffer {
+        bytes: Vec<u8>,
+        exceeded: bool,
+    }
+    impl std::io::Write for CappedBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > MAX_BATCH_BYTES - self.bytes.len() {
+                self.exceeded = true;
+                return Err(std::io::Error::other("batch byte limit"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut buffer = CappedBuffer {
+        bytes: Vec::new(),
+        exceeded: false,
+    };
+    if let Err(error) = serde_json::to_writer(&mut buffer, events) {
+        return Err(if buffer.exceeded {
+            AnalyticsError::InvalidInput(format!(
+                "serialized batch exceeds {MAX_BATCH_BYTES} bytes"
+            ))
+        } else {
+            AnalyticsError::Json(error)
+        });
+    }
+    Ok(buffer.bytes)
+}
+
 mod optional_i64_string {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 

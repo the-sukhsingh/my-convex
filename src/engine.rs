@@ -4,8 +4,8 @@ use duckdb::{Connection, OptionalExt, params};
 use sha2::{Digest, Sha256};
 
 use crate::model::{
-    AnalyticsError, Event, IngestReceipt, MAX_BATCH_BYTES, MAX_BATCH_ROWS, MAX_RESULT_ROWS,
-    QueryResult, TenantContext, TimeseriesQuery, TimeseriesRow, validate_identifier,
+    AnalyticsError, Event, IngestReceipt, MAX_RESULT_ROWS, QueryResult, TenantContext,
+    TimeseriesQuery, TimeseriesRow, encode_batch, validate_identifier,
 };
 
 /// One owner serializes writes through `&mut self`. No raw SQL or writable
@@ -60,20 +60,7 @@ impl Engine {
         events: &[Event],
     ) -> Result<IngestReceipt, AnalyticsError> {
         validate_identifier("request ID", request_id)?;
-        if events.is_empty() || events.len() > MAX_BATCH_ROWS {
-            return Err(AnalyticsError::InvalidInput(format!(
-                "batch must contain 1–{MAX_BATCH_ROWS} events"
-            )));
-        }
-        for event in events {
-            event.validate()?;
-        }
-        let payload = serde_json::to_vec(events)?;
-        if payload.len() > MAX_BATCH_BYTES {
-            return Err(AnalyticsError::InvalidInput(format!(
-                "serialized batch exceeds {MAX_BATCH_BYTES} bytes"
-            )));
-        }
+        let payload = encode_batch(events)?;
         let request_hash = fingerprint(&payload);
         let mut unique = BTreeMap::new();
         for event in events {
