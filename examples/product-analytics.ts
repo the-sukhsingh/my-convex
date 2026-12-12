@@ -1,4 +1,5 @@
 import { AnalyticsClient, defineEventTable, defineSchema, mutation, query, v } from "@analytics-db/sdk";
+import type { DeploymentOptions, SchemaReceipt } from "@analytics-db/sdk";
 
 export const schema = defineSchema({
   events: defineEventTable({
@@ -13,6 +14,13 @@ export const api = {
   events: { track: mutation({ schema }) },
   metrics: { purchases: query({ schema, event: "purchase" }), activity: query({ schema }) },
 } as const;
+
+/** Run from trusted deployment tooling with a separate tenant-scoped deploy key. */
+export async function deployExample(url: string, token: string, options: DeploymentOptions): Promise<SchemaReceipt> {
+  const admin = new AnalyticsClient({ url, token });
+  try { return await admin.deploySchema(schema, options); }
+  finally { admin.close(); }
+}
 
 /** Pass a read/ingest key from a trusted collector's configuration. */
 export async function runExample(url: string, token: string): Promise<void> {

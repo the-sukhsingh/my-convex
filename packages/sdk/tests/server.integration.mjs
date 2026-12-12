@@ -77,6 +77,35 @@ test("TypeScript schema and SDK work against real authenticated Rust HTTP/WebSoc
     eventTimeMs: 65000, amountMicros: (1n << 63n) - 1n, properties: { plan: "pro", sequence: 9007199254740993n } }] };
   const watched = reader.watchQuery(purchases, range, { minReconnectMs: 10, maxReconnectMs: 20 });
 
+  await t.test("schema deployment is durable before acknowledgment and raw HTTP cannot bypass it", async () => {
+    await waitFor(() => watched.getSnapshot().status === "live");
+    const lossy = new AnalyticsClient({ url, token, fetch: async (...input) => {
+      const response = await fetch(...input); await response.arrayBuffer();
+      throw new Error("simulated lost deployment acknowledgment");
+    } });
+    clients.push(lossy);
+    const options = { requestId: "deploy-1", expectedVersion: 0n };
+    await assert.rejects(lossy.deploySchema(schema, options), error => error instanceof TransportError && error.outcomeUnknown);
+    const receipt = await sdk.deploySchema(schema, options);
+    assert.equal(receipt.replayed, true);
+    assert.equal(receipt.version, 1n);
+    const status = await sdk.getSchema();
+    assert.equal(status.active.schemaHash, receipt.schemaHash);
+    assert.deepEqual(status.active.schema, schema.toJSON());
+    await waitFor(() => watched.getSnapshot().result.freshThroughCommit >= receipt.commitId);
+    assert.deepEqual(watched.getSnapshot().result.rows, []);
+    for (const restricted of [reader, collector, other]) {
+      await assert.rejects(restricted.deploySchema(schema, { requestId: "forbidden", expectedVersion: 0n }),
+        error => error instanceof ApiError && error.status === 403);
+    }
+    const response = await fetch(`${url}/v1/ingest`, { method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ requestId: "bypass", events: [{ event: "purchase", eventId: "bypass", subjectId: "user", eventTimeMs: 1,
+        properties: { plan: 12, sequence: "1" } }] }) });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error.code, "schema_validation_failed");
+  });
+
   await t.test("initial snapshot, ingestion, exact int64 aggregate and live visibility", async () => {
     await waitFor(() => watched.getSnapshot().status === "live");
     assert.deepEqual(watched.getSnapshot().result.rows, []);
@@ -125,6 +154,20 @@ test("TypeScript schema and SDK work against real authenticated Rust HTTP/WebSoc
     assert.equal((await reader.query(purchases, range)).rows.length, 2);
     assert.equal((await other.query(purchases, range)).rows.length, 1);
   });
+  await t.test("schema replacement validates history and rejects incompatible or stale deployment", async () => {
+    const evolved = defineSchema({ events: defineEventTable({ purchase: v.object({
+      plan: v.string(), sequence: v.int64(), coupon: v.optional(v.string()),
+    }) }) });
+    const receipt = await sdk.deploySchema(evolved, { requestId: "deploy-2", expectedVersion: 1n });
+    assert.equal(receipt.version, 2n);
+    assert.equal(receipt.validatedEvents, 3);
+    const incompatible = defineSchema({ events: defineEventTable({ purchase: v.object({ plan: v.number(), sequence: v.int64() }) }) });
+    await assert.rejects(sdk.deploySchema(incompatible, { requestId: "bad-schema", expectedVersion: 2n }),
+      error => error instanceof ApiError && error.code === "schema_incompatible");
+    await assert.rejects(sdk.deploySchema(schema, { requestId: "stale-schema", expectedVersion: 1n }),
+      error => error instanceof ApiError && error.code === "schema_version_conflict");
+    assert.equal((await sdk.getSchema()).active.version, 2n);
+  });
   await t.test("server restart resets the baseline and the existing watch reconnects", async () => {
     const address = daemon.address;
     await daemon.stop();
@@ -132,6 +175,7 @@ test("TypeScript schema and SDK work against real authenticated Rust HTTP/WebSoc
     daemon = await start(authFile, address);
     await waitFor(() => watched.getSnapshot().status === "live" && watched.getSnapshot().result.freshThroughCommit === 0n);
     assert.deepEqual(watched.getSnapshot().result.rows, []);
+    assert.equal((await sdk.getSchema()).active, null); // This fixture intentionally restarts :memory:.
     const receipt = await sdk.mutation(track, args);
     await waitFor(() => watched.getSnapshot().result.freshThroughCommit >= receipt.commitId);
     assert.equal(watched.getSnapshot().result.rows[0].count, 1n);

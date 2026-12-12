@@ -17,6 +17,12 @@ const missing: Infer<typeof optional> = {};
 void missing;
 
 function compileOnly(client: AnalyticsClient): void {
+  void client.deploySchema(schema, { requestId: "schema-1", expectedVersion: 0n });
+  void client.getSchema().then(status => { const version: bigint | undefined = status.active?.version; void version; });
+  // @ts-expect-error schema versions are bigint, never numbers
+  void client.deploySchema(schema, { requestId: "schema-1", expectedVersion: 0 });
+  // @ts-expect-error deployment cannot choose the credential's tenant
+  void client.deploySchema(schema, { requestId: "schema-1", expectedVersion: 0n, tenantId: "victim" });
   const event: InferEvent<typeof schema> = { event: "purchase", eventId: "e", subjectId: "s",
     eventTimeMs: 65000, properties: { plan: "pro", seats: 1 }, amountMicros: 9223372036854775807n };
   void client.mutation(api.events.track, { requestId: "r", events: [event] });
