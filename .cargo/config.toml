@@ -1,0 +1,8 @@
+# libduckdb-sys 1.4.4 omits MSVC C++ exception unwinding. DuckDB uses
+# exceptions for query errors/interrupts; unwinding must release native locks.
+# Target-specific variables leave non-MSVC builds unchanged. cc appends them
+# after generic CXXFLAGS; custom target flags must retain /EHsc.
+[env]
+CXXFLAGS_x86_64_pc_windows_msvc = "/EHsc"
+CXXFLAGS_aarch64_pc_windows_msvc = "/EHsc"
+CXXFLAGS_i686_pc_windows_msvc = "/EHsc"
