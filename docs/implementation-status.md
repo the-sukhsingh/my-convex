@@ -33,12 +33,14 @@ Implemented:
 - Durable staged jobs, a bounded separate native reader, checkpointed baseline validation, automatic resume, cancellation, and transactional forward checks on concurrent ingestion.
 - SDK stage/status/cancel/wait methods with exact bigint counters and cancellation of polling independently from server execution.
 - Companion ingestion commit markers written atomically with new event batches; no whole-deployment 100,000-row cap on the staged path.
+- Job-scoped native reader interruption on explicit cancellation and shutdown, with cooperative cancellation checks and identity-guarded retry of native interruption.
+- Target-specific MSVC `/EHsc` configuration and a build guard for bundled DuckDB exception cleanup.
 
 ## Validation
 
 Validated on Windows x86_64 with Rust 1.89.0 and the MSVC target:
 
-- `cargo test --locked --offline -j 4`: 60 tests passed (15 library tests, 20 core integration/harness tests, 9 schema integration/harness tests, 13 live-server integration tests, and 3 staging integration/harness tests).
+- `cargo test --locked --offline -j 4`: 64 tests passed (18 library tests, 20 core integration/harness tests, 9 schema integration/harness tests, 13 live-server integration tests, 3 staging integration/harness tests, and 1 native-error recovery test).
 - `cargo clippy --locked --offline --all-targets -j 4 -- -D warnings`: passed.
 - `cargo fmt --all --check`: passed.
 - The owner-queue tests cover overload rejection, cancelled queued writes, durable commit notifications, accepted-work draining, and notification closure when the owner stops.
@@ -48,6 +50,8 @@ Validated on Windows x86_64 with Rust 1.89.0 and the MSVC target:
 - Loopback admin routes verify the separate deployment scope, raw HTTP validation, existing-data checks, expected-version conflicts, redacted errors, and schema-only visibility advances.
 - Staging tests cover inserts behind the cursor, duplicate page delivery, candidate failure with accepted active-valid ingestion, cancellation and competing publication, persisted cursor resume, and automatic resume after abrupt process exit.
 - A deterministic barrier test blocks the schema reader while proving ingestion and query completion. Rollback injection verifies source/marker/candidate-failure atomicity and final job/receipt/catalog publication.
+- Cancellation tests cover a queued page, wrong-tenant and stale cancellation identities, interruption of a deliberately long native read, continued ingestion, and another tenant's subsequent activation. Shutdown interruption is followed by physical file reopen and automatic resume of the pending deployment.
+- A native conversion/constraint-error fixture verifies repeated execution failures, successful queries on the same connection, and physical file reopen. MSVC builds require C++ exception unwinding through the committed Cargo environment configuration; the native library is rebuilt with `/EHsc`.
 - A 100,001-event historical fixture validates through the staged path while genuine foreground ingestion continues; totals and historical progress are checked. Fixture generation uses native set operations and does not measure application ingestion throughput.
 - A separate executable smoke check generated a temporary key, launched the actual daemon on an ephemeral loopback port, loaded its scoped configuration, and verified HTTP ingestion/replay/query. The temporary daemon, key, and log were removed afterwards.
 
@@ -92,13 +96,15 @@ The generator uses five event names, 1,000 repeating subjects, empty properties,
 
 Bundled DuckDB's file-lock diagnostics required linking the Windows Restart Manager system library. `build.rs` supplies that link only for Windows targets; the cached native compilation is reused. Microsoft's [Restart Manager API requirements](https://learn.microsoft.com/en-us/windows/win32/api/restartmanager/nf-restartmanager-rmendsession) identify `Rstrtmgr.lib`.
 
+Cancellation/error-recovery testing additionally exposed missing C++ exception unwinding in the pinned bundled build. `.cargo/config.toml` supplies target-specific `/EHsc` for MSVC; custom target flags must preserve it. `build.rs` rejects MSVC builds without the required flag. Build from the workspace root to load this configuration. See [DuckDB Rust issue 774](https://github.com/duckdb/duckdb-rs/issues/774) and the [staging contract](staged-schema-validation.md) for the failure/recovery context. This changes the native build configuration without upgrading DuckDB or the storage format. ARM64/i686 configuration is included but only Windows x86_64 has been executed.
+
 ## Important limits
 
 This is a server prototype with scoped static API keys, not application user sessions. The generated operator key now grants read/ingest/deploy for one tenant; existing key files retain their explicit permissions. Credential rotation requires restart. There is no sandbox, general query compiler, funnel/retention operator, or operator dashboard yet.
 
 Schemas are optional until first deployment, then enforced on new ingestion. The original synchronous checks retain their total 100,000-row/byte/work/time gates and occupy the owner. Background staging instead uses short read pages, immutable commit markers, and transactional live-write candidate checks; it has no total historical row/byte/time scan cap. It admits one validating job per tenant and 16 globally, with one separate reader. It is not a general analytics read pool or distributed scheduler.
 
-Staged pages have cooperative row/byte/work/time budgets, while native sort/join execution and memory remain unbounded by those budgets. Native cancellation, million-row staging performance, wide/skewed workloads, terminal-job cleanup, and data-rewriting migrations remain unimplemented/unverified. Shutdown can wait for an executing native page. Source rows must remain immutable until retention/deletion/correction are integrated with the staged baseline contract.
+Staged pages have cooperative row/byte/work/time budgets, while native sort/join execution and memory remain unbounded by those budgets. Explicit cancellation and shutdown interrupt the dedicated reader. This has no hard completion deadline and does not implement cancellation for ordinary queries, writes, or HTTP timeouts. Million-row staging performance, wide/skewed workloads, terminal-job cleanup, and data-rewriting migrations remain unimplemented/unverified. Shutdown waits for native cleanup. Source rows must remain immutable until retention/deletion/correction are integrated with the staged baseline contract.
 
 Query/mutation references bind fixed operations and do not upload or execute handlers. Named API types flow through imports rather than generated files. The declared `events` table does not create new physical tables, typed columns, or indexes. Deployment/version records are retained indefinitely. These are explicit limits against the full developer contract.
 
