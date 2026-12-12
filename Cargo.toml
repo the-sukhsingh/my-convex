@@ -1,0 +1,23 @@
+[package]
+name = "analytics-db"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+description = "An experimental reactive analytical database core"
+
+[dependencies]
+duckdb = { version = "=1.4.4", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
