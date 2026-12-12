@@ -4,6 +4,8 @@ import type { QueryResult } from "./protocol.js";
 import { QuerySubscription } from "./subscription.js";
 import type { SubscriptionOptions } from "./subscription.js";
 import { plainObject, ValidationError } from "./values.js";
+import { deploymentArgs, parseSchemaReceipt, parseSchemaStatus } from "./deployment.js";
+import type { DeploymentOptions, SchemaReceipt, SchemaStatus } from "./deployment.js";
 
 export interface ClientOptions {
   readonly url: string;
@@ -40,6 +42,17 @@ export class AnalyticsClient {
   mutation<A, R>(reference: MutationReference<A, R>, args: A, options: RequestOptions = {}): Promise<R> {
     if (reference.kind !== "mutation" || reference.path !== "/v1/ingest") throw new TypeError("Expected a mutation reference");
     return this.#request(reference, args, options);
+  }
+  /** Admin-only, atomic validation and activation of the schema's JSON descriptor. */
+  deploySchema(schema: { toJSON(): Readonly<Record<string, unknown>> }, args: DeploymentOptions,
+    options: RequestOptions = {}): Promise<SchemaReceipt> {
+    this.#assertOpen();
+    const body = boundedJSON(deploymentArgs(schema, args), 1_048_576);
+    return this.#http("/v1/schema", "POST", body, parseSchemaReceipt, true, options);
+  }
+  getSchema(options: RequestOptions = {}): Promise<SchemaStatus> {
+    this.#assertOpen();
+    return this.#http("/v1/schema", "GET", undefined, parseSchemaStatus, false, options);
   }
   watchQuery<A>(reference: QueryReference<A>, args: A, options: SubscriptionOptions = {}): QuerySubscription<A> {
     this.#assertOpen();
@@ -100,6 +113,11 @@ export class AnalyticsClient {
     this.#assertOpen();
     // Snapshot and encode before awaiting credentials. Never retry with mutated input.
     const body = boundedJSON(reference.wireArgs(reference.parseArgs(args)), 1_048_576);
+    return this.#http(reference.path, "POST", body, reference.parseResult, reference.kind === "mutation", options);
+  }
+
+  async #http<R>(path: string, method: "GET" | "POST", body: string | undefined,
+    parseResult: (value: unknown) => R, write: boolean, options: RequestOptions): Promise<R> {
     const controller = new AbortController();
     this.#requests.add(controller);
     const abort = () => controller.abort();
@@ -111,9 +129,9 @@ export class AnalyticsClient {
       const token = await this.#token(controller.signal);
       controller.signal.throwIfAborted();
       sent = true;
-      const response = await (this.#options.fetch ?? globalThis.fetch)(this.#endpoint(reference.path), {
-        method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body, signal: controller.signal, redirect: "error", credentials: "omit", cache: "no-store",
+      const response = await (this.#options.fetch ?? globalThis.fetch)(this.#endpoint(path), {
+        method, headers: { Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+        ...(body === undefined ? {} : { body }), signal: controller.signal, redirect: "error", credentials: "omit", cache: "no-store",
       });
       const data = await readJSON(response);
       if (!response.ok) {
@@ -123,13 +141,13 @@ export class AnalyticsClient {
         const retryAfterMs = retry !== null && /^\d{1,6}$/.test(retry) ? Number(retry) * 1000 : undefined;
         throw new ApiError(error.code, error.message, response.status, retryAfterMs);
       }
-      return reference.parseResult(data);
+      return parseResult(data);
     } catch (error) {
       if (error instanceof ApiError) throw error;
       if (error instanceof ValidationError && !sent) throw error;
       // No raw transport/provider error: it may contain request headers or the key.
       throw new TransportError(error instanceof ProtocolError ? error.message : "Analytics request failed or was cancelled",
-        sent && reference.kind === "mutation");
+        sent && write);
     } finally {
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", abort);
