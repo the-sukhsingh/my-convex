@@ -21,6 +21,12 @@ pub enum AnalyticsError {
     SchemaConflict(String),
     #[error("schema validation limit: {0}")]
     SchemaLimit(String),
+    #[error("a staged schema is already validating for this tenant")]
+    SchemaStageBusy,
+    #[error("staged schema capacity exhausted or reader unavailable")]
+    SchemaStageCapacity,
+    #[error("staged schema not found")]
+    SchemaStageNotFound,
     #[error(transparent)]
     Storage(#[from] duckdb::Error),
     #[error(transparent)]
