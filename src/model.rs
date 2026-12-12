@@ -13,6 +13,14 @@ pub enum AnalyticsError {
     InvalidInput(String),
     #[error("idempotency conflict: {0}")]
     Conflict(String),
+    #[error("schema validation failed: {0}")]
+    SchemaValidation(String),
+    #[error("schema is incompatible: {0}")]
+    SchemaIncompatible(String),
+    #[error("schema version conflict: {0}")]
+    SchemaConflict(String),
+    #[error("schema validation limit: {0}")]
+    SchemaLimit(String),
     #[error(transparent)]
     Storage(#[from] duckdb::Error),
     #[error(transparent)]
