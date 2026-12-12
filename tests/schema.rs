@@ -343,7 +343,7 @@ fn version_one_database_is_migrated_without_losing_events_or_journal() {
     let version: i32 = connection
         .query_row("SELECT schema_version FROM catalog", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 }
 
 #[test]

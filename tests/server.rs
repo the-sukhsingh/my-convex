@@ -140,6 +140,132 @@ fn schema_manifest(fields: Value) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_schema_http_jobs_are_tenant_scoped_and_publish_an_activation_receipt() {
+    let server = TestServer::start(ServerOptions::default()).await;
+    let url = format!("{}/v1/schema/stages", server.base);
+    let id = "release/../雪?";
+    server
+        .ingest(BOTH_A, "old", json!([event("old", 1)]))
+        .await
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        server
+            .client
+            .get(&url)
+            .query(&[("requestId", id)])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    for token in [READ_ONLY, INGEST_ONLY] {
+        assert_eq!(
+            server
+                .client
+                .get(&url)
+                .query(&[("requestId", id)])
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            server
+                .client
+                .post(format!("{url}/cancel"))
+                .bearer_auth(token)
+                .json(&json!({"requestId":id}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    let request = json!({"requestId":id,"expectedVersion":"0","schema":schema_manifest(json!({}))});
+    let response = server
+        .client
+        .post(&url)
+        .bearer_auth(DEPLOY_ONLY)
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["state"],
+        "validating"
+    );
+    let job: Value = timeout(Duration::from_secs(10), async {
+        loop {
+            let response = server
+                .client
+                .get(&url)
+                .query(&[("requestId", id)])
+                .bearer_auth(DEPLOY_ONLY)
+                .send()
+                .await
+                .unwrap();
+            let job: Value = response.error_for_status().unwrap().json().await.unwrap();
+            if job["state"] != "validating" {
+                break job;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(job["state"], "active");
+    assert_eq!(job["validatedEvents"], "1");
+    assert_eq!(job["receipt"]["version"], "1");
+    assert_eq!(job["receipt"]["commitId"], "2");
+    let replay: Value = server
+        .client
+        .post(&url)
+        .bearer_auth(DEPLOY_ONLY)
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay["receipt"], job["receipt"]);
+    let cancelled: Value = server
+        .client
+        .post(format!("{url}/cancel"))
+        .bearer_auth(DEPLOY_ONLY)
+        .json(&json!({"requestId":id}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cancelled["state"], "active",
+        "cancellation cannot roll back activation"
+    );
+    assert_eq!(
+        server
+            .client
+            .get(&url)
+            .query(&[("requestId", id)])
+            .bearer_auth(DEPLOY_B)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    server.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn schema_admin_permissions_and_raw_http_validation_are_enforced() {
     let server = TestServer::start(ServerOptions::default()).await;
     let url = format!("{}/v1/schema", server.base);
