@@ -1,12 +1,12 @@
 # Executable core contract, version 0
 
-This document describes the Rust engine spike implemented in `src/`, not a released HTTP or TypeScript API. The larger product plan remains in `system-design.md`.
+This document describes the Rust engine API implemented in `src/`. Its fixed HTTP/WebSocket transport is specified separately in [server protocol version 1](server-protocol.md). The larger product plan remains in `system-design.md`.
 
 ## Scope
 
-One process owns a persistent DuckDB database. One `Engine` receives all writes serially through mutable access. Its native database connection is private. A future server must retain this ownership rule behind a bounded queue instead of opening independent writer engines.
+One process owns a persistent DuckDB database. One `Engine` receives all writes serially through mutable access. Its native database connection is private. The server retains this ownership rule behind a bounded queue instead of opening independent writer engines.
 
-There is no network transport, authentication service, JavaScript function runtime, schema compiler, retention worker, or automatic background push yet. `TenantContext` is supplied by a trusted caller and is not proof of authentication. The CLI is a local administrative tool.
+The low-level Rust API assumes a trusted caller. `TenantContext` alone is not proof of authentication, and the CLI remains a local administrative tool. The network server authenticates scoped keys, creates tenant contexts, and routes every engine operation through its bounded owner queue. There is no JavaScript function runtime, schema compiler, or retention worker yet.
 
 ## Ingestion
 
@@ -82,7 +82,7 @@ Changes between initial evaluation and the first refresh remain in the journal, 
 
 Invalidation is conservative: a journal entry's min/max range can include gaps and different event names. Those false positives cause reruns, not incorrect results. No data dependency is narrowed using only the rows an earlier query returned.
 
-This is the engine primitive for later push subscriptions. It does not yet schedule refreshes, open WebSockets, share executions, enforce client backpressure, or persist subscription state across client reconnects. A subscription belongs to its database; switching it to a different database is unsupported. A restored database with an older sequence requires a fresh subscription.
+This is the engine primitive used by the server's push subscriptions. The primitive itself does not schedule refreshes, open WebSockets, share executions, enforce client backpressure, or persist subscription state across reconnects; the transport drives refresh and delivery. `Subscription::fresh_through_commit()` exposes the last checked visibility point even when rows did not change. A subscription belongs to its database; switching it to a different database is unsupported. A restored database with an older sequence requires a fresh subscription.
 
 ## Storage and recovery
 
