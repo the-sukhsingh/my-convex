@@ -14,6 +14,10 @@ use crate::{
     AnalyticsError, Engine, Event, IngestReceipt, QueryResult, SchemaDeployment, SchemaReceipt,
     SchemaStatus, Subscription, TenantContext, TimeseriesQuery,
 };
+use crate::{
+    SchemaStage,
+    schema_reader::{ReaderCommand, SchemaReader},
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoordinatorError {
@@ -30,6 +34,17 @@ pub enum CoordinatorError {
 type Reply<T> = oneshot::Sender<Result<T, AnalyticsError>>;
 
 enum Command {
+    StageSchema {
+        tenant: TenantContext,
+        request: SchemaDeployment,
+        reply: Reply<SchemaStage>,
+    },
+    SchemaStage {
+        tenant: TenantContext,
+        id: String,
+        cancel: bool,
+        reply: Reply<SchemaStage>,
+    },
     DeploySchema {
         tenant: TenantContext,
         request: SchemaDeployment,
@@ -65,6 +80,11 @@ enum Command {
         entered: oneshot::Sender<()>,
         release: std::sync::mpsc::Receiver<()>,
     },
+    #[cfg(test)]
+    ReaderBarrier {
+        entered: oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    },
 }
 
 #[derive(Clone)]
@@ -93,6 +113,10 @@ impl Coordinator {
             );
         }
         let engine = Engine::open(path)?;
+        let reader = SchemaReader::start(engine.schema_reader_connection()?)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
         let head = engine.snapshot()?.commit_id();
         let (sender, receiver) = mpsc::channel(capacity);
         let (commits, observed) = watch::channel(head);
@@ -103,7 +127,7 @@ impl Coordinator {
         };
         let thread = std::thread::Builder::new()
             .name("analytics-owner".into())
-            .spawn(move || run_owner(engine, receiver, commits))?;
+            .spawn(move || runtime.block_on(run_owner(engine, receiver, commits, reader)))?;
         let worker = DatabaseWorker {
             coordinator: coordinator.clone(),
             thread,
@@ -161,6 +185,35 @@ impl Coordinator {
         self.dispatch(|reply| Command::DeploySchema {
             tenant,
             request,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn stage_schema(
+        &self,
+        tenant: TenantContext,
+        request: SchemaDeployment,
+    ) -> Result<SchemaStage, CoordinatorError> {
+        request.validate()?;
+        self.dispatch(|reply| Command::StageSchema {
+            tenant,
+            request,
+            reply,
+        })
+        .await
+    }
+    pub async fn schema_stage(
+        &self,
+        tenant: TenantContext,
+        id: String,
+        cancel: bool,
+    ) -> Result<SchemaStage, CoordinatorError> {
+        validate_identifier("staged deployment request ID", &id)?;
+        self.dispatch(|reply| Command::SchemaStage {
+            tenant,
+            id,
+            cancel,
             reply,
         })
         .await
@@ -239,14 +292,88 @@ impl DatabaseWorker {
     }
 }
 
-fn run_owner(
+async fn run_owner(
     mut engine: Engine,
     mut receiver: mpsc::Receiver<Command>,
     commits: watch::Sender<String>,
+    mut reader: SchemaReader,
 ) {
     let mut finished = None;
-    while let Some(command) = receiver.blocking_recv() {
+    let (mut busy, mut pending, mut reader_live) = (false, true, true);
+    let mut after = (String::new(), String::new());
+    let mut retry_at = std::time::Instant::now();
+    loop {
+        if !busy
+            && pending
+            && reader_live
+            && finished.is_none()
+            && std::time::Instant::now() >= retry_at
+        {
+            match engine.next_schema_work(&after) {
+                Ok(Some(work)) => {
+                    after = (work.tenant.clone(), work.id.clone());
+                    if reader.submit(ReaderCommand::Page(work)).is_ok() {
+                        busy = true;
+                    } else {
+                        retry_at = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                    }
+                }
+                Ok(None) => pending = false,
+                Err(_) => {
+                    retry_at = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                }
+            }
+        }
+        // Unbiased selection lets both accepted foreground work and completed
+        // pages progress under load. There is at most one native page in flight.
+        let command = tokio::select! {
+            command = receiver.recv() => match command { Some(command) => command, None => break },
+            page = reader.results.recv(), if reader_live && finished.is_none() => {
+                busy = false;
+                pending = true;
+                match page {
+                    Some(page) => match engine.apply_schema_page(&page) {
+                        Ok(Some(commit)) => { commits.send_replace(commit); },
+                        Ok(None) => {},
+                        Err(_) => { retry_at = std::time::Instant::now() + std::time::Duration::from_secs(1); }
+                    },
+                    None => { reader_live = false; let _ = engine.fail_schema_reader(); }
+                }
+                continue;
+            },
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)), if pending && !busy && reader_live && finished.is_none() => continue,
+        };
         match command {
+            Command::StageSchema {
+                tenant,
+                request,
+                reply,
+            } => {
+                if reply.is_closed() {
+                    continue;
+                }
+                let result = if reader_live {
+                    engine.stage_schema(&tenant, &request)
+                } else {
+                    Err(AnalyticsError::SchemaStageCapacity)
+                };
+                pending = true;
+                let _ = reply.send(result);
+            }
+            Command::SchemaStage {
+                tenant,
+                id,
+                cancel,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(if cancel {
+                        engine.cancel_schema_stage(&tenant, &id)
+                    } else {
+                        engine.schema_stage(&tenant, &id)
+                    });
+                }
+            }
             Command::DeploySchema {
                 tenant,
                 request,
@@ -331,8 +458,17 @@ fn run_owner(
                 let _ = entered.send(());
                 let _ = release.recv();
             }
+            #[cfg(test)]
+            Command::ReaderBarrier { entered, release } => {
+                assert!(
+                    reader
+                        .submit(ReaderCommand::Barrier { entered, release })
+                        .is_ok()
+                );
+            }
         }
     }
+    drop(reader); // Join the read connection before acknowledging shutdown.
     drop(engine);
     if let Some(finished) = finished {
         let _ = finished.send(());
@@ -342,6 +478,65 @@ fn run_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ingestion_and_queries_progress_while_the_schema_reader_is_blocked() {
+        let (owner, worker) = Coordinator::start(":memory:", 8).unwrap();
+        let (entered, ready) = oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        owner
+            .sender
+            .try_send(Command::ReaderBarrier {
+                entered,
+                release: wait,
+            })
+            .unwrap();
+        ready.await.unwrap();
+        let request = SchemaDeployment {
+            request_id: "stage".into(),
+            expected_version: "0".into(),
+            schema: serde_json::json!({"version":1,"tables":{"events":{"kind":"immutable-events","events":{"visit":{"type":"object","fields":{}}}}}}),
+        };
+        owner.stage_schema(tenant(), request).await.unwrap();
+        let receipt = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            owner.ingest(tenant(), "while-scanning".into(), vec![event()]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(receipt.inserted, 1);
+        assert_eq!(
+            owner.query(tenant(), query()).await.unwrap().rows[0].count,
+            "1"
+        );
+        assert_eq!(
+            owner
+                .schema_stage(tenant(), "stage".into(), false)
+                .await
+                .unwrap()
+                .state,
+            crate::StageState::Validating
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if owner
+                    .schema_stage(tenant(), "stage".into(), false)
+                    .await
+                    .unwrap()
+                    .state
+                    == crate::StageState::Active
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        worker.shutdown().await.unwrap();
+    }
 
     fn tenant() -> TenantContext {
         TenantContext::new("one").unwrap()

@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use axum::{
     Extension, Json, Router,
     extract::{
-        DefaultBodyLimit, Request, State,
+        DefaultBodyLimit, Query, Request, State,
         rejection::JsonRejection,
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
@@ -109,6 +109,8 @@ impl AnalyticsServer {
             .route("/v1/ingest", post(ingest))
             .route("/v1/query", post(query))
             .route("/v1/schema", get(schema_status).post(deploy_schema))
+            .route("/v1/schema/stages", post(stage_schema).get(schema_stage))
+            .route("/v1/schema/stages/cancel", post(cancel_schema_stage))
             .route("/v1/subscribe", get(subscribe))
             .layer(DefaultBodyLimit::max(1_048_576))
             .layer(middleware::from_fn_with_state(self.state.clone(), admit))
@@ -225,6 +227,21 @@ impl From<CoordinatorError> for ApiError {
                 "schema_validation_limit",
                 message,
             ),
+            CoordinatorError::Database(AnalyticsError::SchemaStageBusy) => Self::new(
+                StatusCode::CONFLICT,
+                "schema_stage_busy",
+                "a staged schema is already validating for this tenant",
+            ),
+            CoordinatorError::Database(AnalyticsError::SchemaStageCapacity) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "schema_stage_capacity",
+                "staged validation capacity exhausted or reader unavailable",
+            ),
+            CoordinatorError::Database(AnalyticsError::SchemaStageNotFound) => Self::new(
+                StatusCode::NOT_FOUND,
+                "schema_stage_not_found",
+                "staged schema not found",
+            ),
             CoordinatorError::Database(_) => Self::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "database_error",
@@ -293,6 +310,7 @@ async fn admit(
             "/v1/ingest" => Some(Permission::Ingest),
             "/v1/query" => Some(Permission::Read),
             "/v1/schema" => Some(Permission::Deploy),
+            "/v1/schema/stages" | "/v1/schema/stages/cancel" => Some(Permission::Deploy),
             _ => None,
         };
         if let Some(permission) = permission {
@@ -387,6 +405,48 @@ async fn deploy_schema(
 ) -> Result<Json<crate::SchemaReceipt>, ApiError> {
     let Json(request) = body.map_err(ApiError::invalid_json)?;
     Ok(Json(state.owner.deploy_schema(tenant, request).await?))
+}
+
+async fn stage_schema(
+    State(state): State<Arc<ServerState>>,
+    Extension(tenant): Extension<TenantContext>,
+    body: Result<Json<crate::SchemaDeployment>, JsonRejection>,
+) -> Result<(StatusCode, Json<crate::SchemaStage>), ApiError> {
+    let Json(request) = body.map_err(ApiError::invalid_json)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(state.owner.stage_schema(tenant, request).await?),
+    ))
+}
+async fn schema_stage(
+    State(state): State<Arc<ServerState>>,
+    Extension(tenant): Extension<TenantContext>,
+    Query(request): Query<StageRequest>,
+) -> Result<Json<crate::SchemaStage>, ApiError> {
+    Ok(Json(
+        state
+            .owner
+            .schema_stage(tenant, request.request_id, false)
+            .await?,
+    ))
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StageRequest {
+    request_id: String,
+}
+async fn cancel_schema_stage(
+    State(state): State<Arc<ServerState>>,
+    Extension(tenant): Extension<TenantContext>,
+    body: Result<Json<StageRequest>, JsonRejection>,
+) -> Result<Json<crate::SchemaStage>, ApiError> {
+    let Json(request) = body.map_err(ApiError::invalid_json)?;
+    Ok(Json(
+        state
+            .owner
+            .schema_stage(tenant, request.request_id, true)
+            .await?,
+    ))
 }
 
 async fn subscribe(
