@@ -1,0 +1,19 @@
+{
+  "name": "analytics-db-workspace",
+  "private": true,
+  "type": "module",
+  "workspaces": ["packages/sdk"],
+  "scripts": {
+    "build": "tsc -p packages/sdk/tsconfig.json",
+    "typecheck": "npm run build && tsc -p tsconfig.json",
+    "test": "npm run typecheck && node --test packages/sdk/tests/*.test.mjs",
+    "test:server": "npm run build && node --test packages/sdk/tests/server.integration.mjs"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.2",
+    "react": "19.2.0",
+    "react-test-renderer": "19.2.0",
+    "typescript": "5.9.3"
+  },
+  "engines": { "node": ">=22.15" }
+}

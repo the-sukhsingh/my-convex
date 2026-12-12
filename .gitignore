@@ -1,6 +1,10 @@
 /target/
 /data/
 /benchmark-results/
+node_modules/
+.npm-cache/
+packages/*/dist/
+*.tgz
 *.duckdb
 *.duckdb.wal
 *.db
