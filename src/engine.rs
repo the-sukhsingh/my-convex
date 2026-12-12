@@ -1,0 +1,362 @@
+use std::{collections::BTreeMap, path::Path};
+
+use duckdb::{Connection, OptionalExt, params};
+use sha2::{Digest, Sha256};
+
+use crate::model::{
+    AnalyticsError, Event, IngestReceipt, MAX_BATCH_BYTES, MAX_BATCH_ROWS, MAX_RESULT_ROWS,
+    QueryResult, TenantContext, TimeseriesQuery, TimeseriesRow, validate_identifier,
+};
+
+/// One owner serializes writes through `&mut self`. No raw SQL or writable
+/// connection escapes this API. Transports must put this owner behind one queue.
+pub struct Engine {
+    connection: Connection,
+    #[cfg(test)]
+    fail_after_source: bool,
+}
+
+impl Engine {
+    pub fn engine_version(&self) -> Result<String, AnalyticsError> {
+        Ok(self.connection.version()?)
+    }
+
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, AnalyticsError> {
+        let mut connection = Connection::open(path)?;
+        {
+            let transaction = connection.transaction()?;
+            transaction.execute_batch(include_str!("schema.sql"))?;
+            let version: i32 = transaction.query_row(
+                "SELECT schema_version FROM catalog WHERE singleton = true",
+                [],
+                |row| row.get(0),
+            )?;
+            if version != 1 {
+                return Err(AnalyticsError::InvalidInput(format!(
+                    "unsupported database schema version {version}"
+                )));
+            }
+            transaction.commit()?;
+        }
+        // Staging is connection-local, bounded by validation, and participates
+        // in the same native transaction as the source and derived tables.
+        connection.execute_batch(
+            "CREATE TEMP TABLE incoming AS
+                SELECT tenant_id, event_id, subject_id, event_name, event_time_ms,
+                       amount_micros, properties_json, payload_hash FROM events WHERE false;
+             CREATE TEMP TABLE new_events AS SELECT * FROM incoming WHERE false;",
+        )?;
+        Ok(Self {
+            connection,
+            #[cfg(test)]
+            fail_after_source: false,
+        })
+    }
+
+    pub fn ingest(
+        &mut self,
+        tenant: &TenantContext,
+        request_id: &str,
+        events: &[Event],
+    ) -> Result<IngestReceipt, AnalyticsError> {
+        validate_identifier("request ID", request_id)?;
+        if events.is_empty() || events.len() > MAX_BATCH_ROWS {
+            return Err(AnalyticsError::InvalidInput(format!(
+                "batch must contain 1–{MAX_BATCH_ROWS} events"
+            )));
+        }
+        for event in events {
+            event.validate()?;
+        }
+        let payload = serde_json::to_vec(events)?;
+        if payload.len() > MAX_BATCH_BYTES {
+            return Err(AnalyticsError::InvalidInput(format!(
+                "serialized batch exceeds {MAX_BATCH_BYTES} bytes"
+            )));
+        }
+        let request_hash = fingerprint(&payload);
+        let mut unique = BTreeMap::new();
+        for event in events {
+            if let Some(previous) = unique.insert(&event.event_id, event)
+                && previous != event
+            {
+                return Err(AnalyticsError::Conflict(
+                    "an event ID appears with different payloads in the same batch".into(),
+                ));
+            }
+        }
+
+        let transaction = self.connection.transaction()?;
+        let previous = transaction
+            .query_row(
+                "SELECT payload_hash, commit_id, inserted, duplicates FROM receipts
+                 WHERE tenant_id = ? AND request_id = ?",
+                params![tenant.id(), request_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, u32>(2)?,
+                        row.get::<_, u32>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((hash, commit, inserted, duplicates)) = previous {
+            if hash != request_hash {
+                return Err(AnalyticsError::Conflict(
+                    "request ID was already committed with a different payload".into(),
+                ));
+            }
+            // Dropping this read-only transaction rolls it back without a new commit.
+            return Ok(IngestReceipt {
+                commit_id: commit.to_string(),
+                inserted,
+                duplicates,
+                replayed: true,
+            });
+        }
+
+        transaction.execute_batch("DELETE FROM incoming; DELETE FROM new_events;")?;
+        {
+            let mut appender = transaction.appender("incoming")?;
+            for event in unique.values() {
+                let properties = serde_json::to_string(&event.properties)?;
+                let event_hash = fingerprint(&serde_json::to_vec(event)?);
+                appender.append_row(params![
+                    tenant.id(),
+                    event.event_id,
+                    event.subject_id,
+                    event.event,
+                    event.event_time_ms,
+                    event.amount_micros,
+                    properties,
+                    event_hash,
+                ])?;
+            }
+            appender.flush()?;
+        }
+
+        let conflicting: i64 = transaction.query_row(
+            "SELECT count(*) FROM incoming i JOIN events e
+             ON e.tenant_id = i.tenant_id AND e.event_id = i.event_id
+             WHERE e.payload_hash <> i.payload_hash",
+            [],
+            |row| row.get(0),
+        )?;
+        if conflicting != 0 {
+            return Err(AnalyticsError::Conflict(
+                "an event ID was already committed with a different payload".into(),
+            ));
+        }
+
+        transaction.execute_batch(
+            "INSERT INTO new_events
+                SELECT i.* FROM incoming i WHERE NOT EXISTS
+                    (SELECT 1 FROM events e
+                     WHERE e.tenant_id = i.tenant_id AND e.event_id = i.event_id);
+             INSERT INTO events
+                (tenant_id, event_id, subject_id, event_name, event_time_ms,
+                 amount_micros, properties_json, payload_hash)
+                SELECT * FROM new_events;",
+        )?;
+
+        #[cfg(test)]
+        if self.fail_after_source {
+            return Err(AnalyticsError::InvalidInput(
+                "injected failure after source write".into(),
+            ));
+        }
+
+        transaction.execute_batch(
+            "INSERT INTO minute_rollups
+                SELECT tenant_id, (event_time_ms // 60000) * 60000, event_name,
+                       count(*), coalesce(sum(amount_micros::HUGEINT), 0)
+                FROM new_events GROUP BY 1, 2, 3
+             ON CONFLICT (tenant_id, bucket_start_ms, event_name) DO UPDATE SET
+                event_count = minute_rollups.event_count + excluded.event_count,
+                amount_micros = minute_rollups.amount_micros + excluded.amount_micros;
+             UPDATE catalog SET commit_id = commit_id + 1 WHERE singleton = true;",
+        )?;
+        let commit: i64 = transaction.query_row(
+            "SELECT commit_id FROM catalog WHERE singleton = true",
+            [],
+            |row| row.get(0),
+        )?;
+        let inserted: u32 =
+            transaction.query_row("SELECT count(*) FROM new_events", [], |row| row.get(0))?;
+        let duplicates = events.len() as u32 - inserted;
+        if inserted > 0 {
+            transaction.execute(
+                "INSERT INTO change_journal
+                 SELECT ?, ?, min(event_time_ms), max(event_time_ms), count(*) FROM new_events",
+                params![commit, tenant.id()],
+            )?;
+        }
+        transaction.execute(
+            "INSERT INTO receipts VALUES (?, ?, ?, ?, ?, ?)",
+            params![
+                tenant.id(),
+                request_id,
+                request_hash,
+                commit,
+                inserted,
+                duplicates
+            ],
+        )?;
+        // Do not acknowledge before this succeeds. Native transaction rollback
+        // handles every earlier error, including appender and rollup failures.
+        transaction.commit()?;
+        Ok(IngestReceipt {
+            commit_id: commit.to_string(),
+            inserted,
+            duplicates,
+            replayed: false,
+        })
+    }
+
+    /// Opening a read transaction and reading catalog pins a real native
+    /// snapshot. All queries on the returned object share that snapshot.
+    pub fn snapshot(&self) -> Result<Snapshot, AnalyticsError> {
+        let connection = self.connection.try_clone()?;
+        connection.execute_batch("BEGIN TRANSACTION")?;
+        let commit_id = connection.query_row(
+            "SELECT commit_id FROM catalog WHERE singleton = true",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(Snapshot {
+            connection,
+            commit_id,
+        })
+    }
+}
+
+pub struct Snapshot {
+    connection: Connection,
+    pub(crate) commit_id: i64,
+}
+
+impl Snapshot {
+    pub fn commit_id(&self) -> String {
+        self.commit_id.to_string()
+    }
+
+    /// Sparse, UTC, minute-aligned buckets over [from_ms, to_ms).
+    pub fn timeseries(
+        &self,
+        tenant: &TenantContext,
+        query: &TimeseriesQuery,
+    ) -> Result<QueryResult, AnalyticsError> {
+        query.validate()?;
+        let mut statement = self.connection.prepare(
+            "SELECT bucket_start_ms, event_name, event_count::VARCHAR, amount_micros::VARCHAR
+             FROM minute_rollups WHERE tenant_id = ? AND bucket_start_ms >= ?
+                AND bucket_start_ms < ? AND (?::VARCHAR IS NULL OR event_name = ?::VARCHAR)
+             ORDER BY bucket_start_ms, event_name LIMIT ?",
+        )?;
+        let rows = statement
+            .query_map(
+                params![
+                    tenant.id(),
+                    query.from_ms,
+                    query.to_ms,
+                    query.event,
+                    query.event,
+                    (MAX_RESULT_ROWS + 1) as i64
+                ],
+                |row| {
+                    Ok(TimeseriesRow {
+                        bucket_start_ms: row.get(0)?,
+                        event: row.get(1)?,
+                        count: row.get(2)?,
+                        total_amount_micros: row.get(3)?,
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        if rows.len() > MAX_RESULT_ROWS {
+            return Err(AnalyticsError::InvalidInput(
+                "query exceeds the 10,000-row result limit".into(),
+            ));
+        }
+        Ok(QueryResult {
+            fresh_through_commit: self.commit_id(),
+            rows,
+        })
+    }
+
+    pub(crate) fn overlaps_since(
+        &self,
+        tenant: &TenantContext,
+        query: &TimeseriesQuery,
+        after: i64,
+    ) -> Result<bool, AnalyticsError> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM change_journal
+             WHERE commit_id > ? AND commit_id <= ? AND tenant_id = ?
+               AND max_event_time_ms >= ? AND min_event_time_ms < ?)",
+            params![
+                after,
+                self.commit_id,
+                tenant.id(),
+                query.from_ms,
+                query.to_ms
+            ],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = self.connection.execute_batch("ROLLBACK");
+    }
+}
+
+fn fingerprint(payload: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_after_source_rolls_back_all_durable_state() {
+        let mut engine = Engine::open(":memory:").unwrap();
+        let tenant = TenantContext::new("tenant").unwrap();
+        let event = Event {
+            event_id: "one".into(),
+            subject_id: "user".into(),
+            event: "purchase".into(),
+            event_time_ms: 0,
+            amount_micros: Some(42),
+            properties: Default::default(),
+        };
+        engine.fail_after_source = true;
+        assert!(
+            engine
+                .ingest(&tenant, "request", std::slice::from_ref(&event))
+                .is_err()
+        );
+        for table in ["events", "minute_rollups", "receipts", "change_journal"] {
+            let count: i64 = engine
+                .connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{table} survived rollback");
+        }
+        assert_eq!(engine.snapshot().unwrap().commit_id(), "0");
+        engine.fail_after_source = false;
+        assert_eq!(
+            engine
+                .ingest(&tenant, "request", &[event])
+                .unwrap()
+                .commit_id,
+            "1"
+        );
+    }
+}
