@@ -52,6 +52,9 @@ Allowed-origin preflight uses `GET, POST, OPTIONS` and `Authorization, Content-T
 | `POST /v1/query` | Bearer key with `read` | One snapshot of the minute-series query |
 | `GET /v1/schema` | Bearer key with `deploy` | Current tenant schema and visibility point |
 | `POST /v1/schema` | Bearer key with `deploy` | Atomic schema validation/activation receipt |
+| `POST /v1/schema/stages` | Bearer key with `deploy` | 202 durable background validation job |
+| `GET /v1/schema/stages?requestId=...` | Bearer key with `deploy` | Job progress/terminal receipt |
+| `POST /v1/schema/stages/cancel` | Bearer key with `deploy` | Cancel pending job using JSON requestId |
 | `GET /v1/subscribe` | First WebSocket message with `read` | See below |
 
 HTTP data routes authenticate before parsing JSON. Tenant identity comes solely from the credential, never a request field or `X-Tenant-ID` header.
@@ -114,6 +117,8 @@ On timeout or lost response, retry a write with the **same request ID and same e
 
 For schema deployment, retry the same request ID, expected version, and descriptor. The [deployment contract](schema-deployment.md) specifies `schema_version_conflict`, `schema_incompatible`, the deploy-only admin scope, history validation, and synchronous scan limits. A schema commit triggers subscription visibility advances while leaving minute rows unchanged.
 
+The [background staging API](staged-schema-validation.md) removes total history scan limits from the staged path. It uses the same deployment input but persists a job with exact decimal-string progress counters. Candidate failure/cancellation is represented by job state; successful activation publishes its receipt automatically. Ingestion remains governed by the current active schema while transactional candidate checks protect the final handoff. Admission/progress/cancellation metadata alone does not advance the analytical commit sequence.
+
 ## WebSocket API
 
 Connect to `/v1/subscribe` without URL query parameters. Browser WebSocket APIs cannot generally set Authorization headers, so authentication is the first text message:
@@ -162,7 +167,7 @@ The server sends Ping frames every 20 seconds by default. Browsers answer these 
 
 The daemon handles Ctrl+C and has a Unix SIGTERM path. Linux execution remains a separate validation gate; the current development checks run on Windows.
 
-The journal, schema versions, receipts, and raw events are still retained indefinitely. Per-key rate limits, distributed coordination, query caches, persisted subscriptions, background staged schema validation, TypeScript function deployment, funnels/retention, and production benchmark claims remain outside this transport.
+The journal, staged jobs, commit markers, schema versions, receipts, and raw events are still retained indefinitely. Per-key rate limits, distributed coordination, query caches, persisted subscriptions, TypeScript function deployment, funnels/retention, and production benchmark claims remain outside this transport. Staged history scans use a separate reader; ordinary queries and synchronous deployments still use the owner queue.
 
 ## PowerShell HTTP example
 

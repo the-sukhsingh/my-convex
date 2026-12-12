@@ -14,6 +14,8 @@ The low-level Rust API assumes a trusted caller. `TenantContext` alone is not pr
 
 Before the first deployment, property/event-name ingestion is schemaless. Activation requires a stable deployment request ID and expected tenant schema version. Existing-data incompatibility, version conflict, malformed descriptors, or scan limits reject activation. Schema-only journal entries advance subscription visibility without generating event contributions or rerunning unchanged minute results. See the [schema deployment contract](schema-deployment.md) for the supported language, permissions, resource gates, persistence upgrade, and SDK calls.
 
+For large deployments, `stage_schema` persists a job and returns without scanning history on the owner. A separate same-process reader scans a fixed ingestion-commit baseline with short native snapshots. Ingestion checks the candidate alongside active enforcement; a candidate mismatch fails the job while accepting an active-valid write. Only the owner checkpoints progress or publishes activation. Job bookkeeping does not change analytical visibility; final activation commits the job receipt, version, visibility commit, and journal together. The [staging contract](staged-schema-validation.md) defines cancellation, resume, resource limits, and decimal progress counters.
+
 ## Ingestion
 
 `Engine::ingest(tenant, request_id, events)` accepts one atomic, nonempty batch:
@@ -92,7 +94,7 @@ This is the engine primitive used by the server's push subscriptions. The primit
 
 ## Storage and recovery
 
-DuckDB is pinned to the 1.4.4 Rust package with bundled native sources. The native database and WAL provide recovery. The application journal supplies invalidation, not physical recovery. Physical catalog format 1 is upgraded atomically to format 2 on open; unsupported formats are rejected. This physical format number is independent of each tenant's deployment version and the JSON descriptor format version.
+DuckDB is pinned to the 1.4.4 Rust package with bundled native sources. The native database and WAL provide recovery. The application journal supplies invalidation, not physical recovery. Physical catalog formats 1 and 2 upgrade transactionally to format 3 on open; unsupported formats are rejected. New event commit markers are written atomically in a companion table; absent legacy markers mean commit zero. This physical format number is independent of each tenant's deployment version and the JSON descriptor format version.
 
 Normal reopening verifies persisted rollups, receipts, and journal entries. A subprocess test also exits without running Rust destructors, leaves an uncheckpointed WAL, and checks recovery plus a retry after the missing acknowledgment. Termination during I/O, disk-full behavior, storage-device durability, and backup/restore still need dedicated validation before production guarantees can be made.
 
