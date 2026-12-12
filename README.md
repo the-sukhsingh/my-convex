@@ -1,8 +1,8 @@
 # Reactive analytics database
 
-An early Rust/DuckDB prototype of a self-hostable analytical database with a Convex-inspired TypeScript workflow. It includes an authenticated HTTP/WebSocket server, typed event schemas, query/mutation references, a reactive TypeScript SDK, and optional React hooks. Server-side schema deployment and isolated function execution remain future work.
+An early Rust/DuckDB prototype of a self-hostable analytical database with a Convex-inspired TypeScript workflow. It includes an authenticated HTTP/WebSocket server, durable server-enforced event schemas, query/mutation references, a reactive TypeScript SDK, and optional React hooks. Isolated function execution remains future work.
 
-Read the [system design](docs/system-design.md), [core contract](docs/api-contract.md), [server protocol](docs/server-protocol.md), [TypeScript guide](docs/typescript-sdk.md), and [implementation status](docs/implementation-status.md).
+Read the [system design](docs/system-design.md), [core contract](docs/api-contract.md), [server protocol](docs/server-protocol.md), [TypeScript guide](docs/typescript-sdk.md), [schema deployment guide](docs/schema-deployment.md), and [implementation status](docs/implementation-status.md).
 
 ## Requirements
 
@@ -67,13 +67,13 @@ $env:ANALYTICS_AUTH_FILE = (Resolve-Path data/auth.json).Path
 cargo run --bin analytics-db-server -- data/analytics.duckdb 127.0.0.1:3210
 ```
 
-The generated key is saved to the ignored data directory, never printed, and grants read/ingest for `my-project`. The command refuses to overwrite an existing key file. See the [protocol guide](docs/server-protocol.md) for scoped keys, HTTP examples, allowed browser origins, WebSocket authentication, limits, and graceful shutdown. Default access is loopback; remote deployment needs TLS and proxy connection limits.
+The generated operator key is saved to the ignored data directory, never printed, and grants read/ingest/deploy for `my-project`. Provision separate narrow keys for collectors and authorized dashboards. The command refuses to overwrite an existing key file. See the [protocol guide](docs/server-protocol.md) for scoped keys, HTTP examples, allowed browser origins, WebSocket authentication, limits, and graceful shutdown. Default access is loopback; remote deployment needs TLS and proxy connection limits.
 
 ## Current boundaries
 
-Implemented: atomic batches, tenant-scoped event/request deduplication, exact minute count/sum rollups, pinned snapshots, durable journal invalidation, a bounded database-owner queue, scoped API keys, HTTP ingestion/query endpoints, WebSocket updates/reconnect snapshots, local CLI commands, typed SDK validation/references, and React query/mutation hooks.
+Implemented: atomic batches, tenant-scoped event/request deduplication, exact minute count/sum rollups, pinned snapshots, durable journal invalidation, a bounded database-owner queue, scoped API keys, HTTP ingestion/query/schema endpoints, WebSocket updates/reconnect snapshots, local CLI commands, typed SDK validation/references, server schema deployment/compatibility checks, and React query/mutation hooks.
 
-Pending: deployed/enforced schema catalogs, generated function deployment, user-session authentication, sandboxed functions, funnels, retention queries, deletion/TTL jobs, bounded journal replay, query caching/sharing, parallel read scheduling, mixed-workload benchmarks, and Docker packaging.
+Pending: background staged schema validation and data migrations, generated function deployment, user-session authentication, sandboxed functions, funnels, retention queries, deletion/TTL jobs, bounded journal replay, query caching/sharing, parallel read scheduling, mixed-workload benchmarks, and Docker packaging.
 
 ## TypeScript development
 
@@ -86,4 +86,4 @@ cargo build --locked --bin analytics-db-server
 npm run test:server
 ```
 
-The [typechecked example](examples/product-analytics.ts) defines event properties, named `mutation`/`query` references, typed calls, and a live listener. The [SDK guide](docs/typescript-sdk.md) covers the React `useQuery`/`useMutation` API, exact bigint values, retry identities, and reconnect semantics. Schema validation currently runs in the SDK; it does not deploy a server schema or execute application JavaScript.
+The [typechecked example](examples/product-analytics.ts) defines event properties, named `mutation`/`query` references, a separate deployment helper, typed calls, and a live listener. The [SDK guide](docs/typescript-sdk.md) covers React hooks, exact bigint values, retry identities, and reconnect semantics. Deploy with `admin.deploySchema(schema, { requestId, expectedVersion: 0n })` to enable authoritative validation. See the [deployment guide](docs/schema-deployment.md) for admin keys, existing-data checks, scan limits, and the automatic physical format-2 upgrade. Deployment sends data, not executable application JavaScript.

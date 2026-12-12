@@ -1,6 +1,6 @@
 # TypeScript schemas and SDK, version 0.1
 
-This increment adds typed event declarations, named query/mutation references, an HTTP/WebSocket client, and optional React hooks. It uses the existing [server protocol](server-protocol.md). The package is a private local workspace package, not a published npm release.
+The SDK provides typed event declarations, named query/mutation references, an HTTP/WebSocket client, optional React hooks, and server-enforced schema deployment. It uses the [server protocol](server-protocol.md) and [schema deployment contract](schema-deployment.md). The package is a private local workspace package, not a published npm release.
 
 ## Install and check
 
@@ -50,11 +50,11 @@ export const api = {
 
 Available validators: `v.string()`, finite `v.number()`, `v.boolean()`, `v.null()`, `v.literal(...)`, `v.optional(...)`, `v.array(...)`, strict `v.object(...)`, `v.union(...)`, `v.timestamp()`, and `v.int64()`. Timestamps are safe integer UTC milliseconds; int64 values are signed-range `bigint`. Optional object fields may be omitted. Unknown fields, custom prototypes, accessors, lone surrogate strings, and invalid values are rejected. Objects/arrays are copied and frozen, with nesting limited to 32 and arrays to 10,000 elements. `v.number()` is a JavaScript floating-point value; use `v.int64()` for exact integer properties.
 
-`Infer<typeof validator>`, `InferEvent<typeof schema>`, `FunctionArgs<typeof reference>`, and `FunctionReturnType<typeof reference>` expose inferred application types. `schema.parseEvent(unknown)` validates untyped input directly. `schema.toJSON()` produces an immutable informational description, including format version 1.
+`Infer<typeof validator>`, `InferEvent<typeof schema>`, `FunctionArgs<typeof reference>`, and `FunctionReturnType<typeof reference>` expose inferred application types. `schema.parseEvent(unknown)` validates untyped input directly. `schema.toJSON()` produces an immutable deployment descriptor, including format version 1.
 
-The SDK validates declarations locally. **This schema is not deployed or enforced by the Rust server.** Other clients and the CLI can ingest properties/event names outside it. Authorization, tenant scope, envelope limits, transactions, and idempotency remain server-enforced. All-event query results therefore expose `event: string`, including event names another producer may write. Never use SDK validation as an authorization boundary.
+The SDK validates inputs locally and exports a descriptor for deployment. **Call `admin.deploySchema(schema, { requestId, expectedVersion })` using a tenant-scoped deploy key to activate server enforcement.** `admin.getSchema()` returns the current active version/descriptor; use `0n` as expected version before first deployment. The server checks existing events before activation and enforces the active schema on all new ingestion paths, including raw HTTP and the CLI. Until first deployment, property/event-name ingestion is schemaless. Never treat SDK validation alone as an authorization boundary. Query result event names remain typed as string because a reference need not be bound to the currently deployed schema version.
 
-These references bind the existing atomic ingestion and minute-series operations; their names are local imports, not server function identifiers. Types flow through ordinary imports without a code-generation step. There is no arbitrary handler execution, schema migration/backfill, mutable dimension table, declared index, retention configuration, or general analytical plan compiler in this increment. Unsupported capabilities are not represented as no-op methods. This is a deliberate first slice of the broader design.
+These references bind the existing atomic ingestion and minute-series operations; their names are local imports, not server function identifiers. Types flow through ordinary imports without a code-generation step. Deployment persists a data-only schema catalog and checks compatibility; it does not upload handlers, rewrite data, create physical typed columns/indexes, configure retention, or introduce a general analytical plan compiler. See the [deployment guide](schema-deployment.md) for admin permissions, exact retry/CAS semantics, synchronous validation limits, and persistence upgrades.
 
 ## Typed HTTP calls and exact numbers
 
