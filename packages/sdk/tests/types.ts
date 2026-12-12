@@ -18,6 +18,14 @@ void missing;
 
 function compileOnly(client: AnalyticsClient): void {
   void client.deploySchema(schema, { requestId: "schema-1", expectedVersion: 0n });
+  void client.stageSchema(schema, { requestId: "background-1", expectedVersion: 0n });
+  void client.waitForSchemaStage("background-1").then(job => {
+    const rows: bigint = job.validatedEvents;
+    const commit: bigint | undefined = job.receipt?.commitId;
+    void rows; void commit;
+  });
+  // @ts-expect-error stage expected versions require bigint
+  void client.stageSchema(schema, { requestId: "background-1", expectedVersion: 0 });
   void client.getSchema().then(status => { const version: bigint | undefined = status.active?.version; void version; });
   // @ts-expect-error schema versions are bigint, never numbers
   void client.deploySchema(schema, { requestId: "schema-1", expectedVersion: 0 });

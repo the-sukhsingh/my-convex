@@ -1,5 +1,5 @@
 import { AnalyticsClient, defineEventTable, defineSchema, mutation, query, v } from "@analytics-db/sdk";
-import type { DeploymentOptions, SchemaReceipt } from "@analytics-db/sdk";
+import type { DeploymentOptions, StageReceipt } from "@analytics-db/sdk";
 
 export const schema = defineSchema({
   events: defineEventTable({
@@ -16,9 +16,14 @@ export const api = {
 } as const;
 
 /** Run from trusted deployment tooling with a separate tenant-scoped deploy key. */
-export async function deployExample(url: string, token: string, options: DeploymentOptions): Promise<SchemaReceipt> {
+export async function deployExample(url: string, token: string, options: DeploymentOptions): Promise<StageReceipt> {
   const admin = new AnalyticsClient({ url, token });
-  try { return await admin.deploySchema(schema, options); }
+  try {
+    await admin.stageSchema(schema, options);
+    const job = await admin.waitForSchemaStage(options.requestId);
+    if (job.state !== "active" || !job.receipt) throw new Error(`Schema deployment ${job.state}: ${job.errorCode}`);
+    return job.receipt;
+  }
   finally { admin.close(); }
 }
 
