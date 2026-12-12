@@ -2,6 +2,8 @@
 
 This is the fixed event-ingestion and minute-series API around the Rust core. It does not deploy TypeScript functions, execute SQL supplied by clients, or implement a general Convex-compatible protocol.
 
+The [TypeScript SDK](typescript-sdk.md) binds this protocol with typed declarations, exact bigint conversion, live subscriptions, and optional React hooks. Its property schemas are currently enforced locally by that SDK, not deployed to the Rust server.
+
 ## Start locally
 
 Generate an authentication file without printing its key. The command creates missing parent directories and refuses to overwrite an existing file:
@@ -153,7 +155,7 @@ The server sends Ping frames every 20 seconds by default. Browsers answer these 
 
 The daemon handles Ctrl+C and has a Unix SIGTERM path. Linux execution remains a separate validation gate; the current development checks run on Windows.
 
-The journal, receipts, and raw events are still retained indefinitely. Per-key rate limits, distributed coordination, query caches, persisted subscriptions, TypeScript function deployment, funnels/retention, and production benchmark claims remain outside this increment.
+The journal, receipts, and raw events are still retained indefinitely. Per-key rate limits, distributed coordination, query caches, persisted subscriptions, server schema catalogs, TypeScript function deployment, funnels/retention, and production benchmark claims remain outside this transport.
 
 ## PowerShell HTTP example
 

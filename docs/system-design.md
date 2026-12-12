@@ -1,6 +1,6 @@
 # Convex-inspired database for live product analytics
 
-Status: proposed system design with an initial Rust/DuckDB engine spike. See [implementation status](implementation-status.md) and the [implemented core contract](api-contract.md) for the current boundary.
+Status: proposed system design with a Rust/DuckDB core, fixed authenticated transport, and an initial TypeScript SDK. See [implementation status](implementation-status.md), [implemented core contract](api-contract.md), and [SDK guide](typescript-sdk.md) for the current boundary.
 
 Prepared: 12 December 2026.
 
@@ -140,6 +140,14 @@ Promote frequently filtered properties into typed columns. Keep flexible JSON pr
 Subject identity is scoped to a tenant. The MVP accepts a stable application-provided subject ID. Anonymous-to-known identity merging is a later, explicit feature because retroactive merging changes funnels, cohorts, and distinct-user metrics.
 
 ## 5. Developer contract
+
+### Implemented first slice and deviations
+
+The initial SDK declares a single `events` table with event-name-specific property validators. Named `mutation({ schema })` and `query({ schema, event? })` references bind existing ingestion and minute-series operations. Ordinary TypeScript imports infer argument/result types without generation. It includes framework-neutral subscriptions and optional React hooks.
+
+These declarations are validated by the SDK and can be described as JSON, but are not a deployed, authoritative catalog. Direct protocol callers still receive only the server's existing envelope validation; SDK schemas are not a security boundary. There are no uploaded handlers, new physical typed columns, mutable dimension tables, schema/index backfills, general plans, or retained-schema migrations yet. Server-owned catalog deployment and isolated function execution remain required to reach the full contract below. This narrower implementation is documented in the [SDK guide](typescript-sdk.md), rather than presented as completion of Phase 2.
+
+### Full proposed contract
 
 Provide a project directory with `schema.ts`, server functions, generated API types, a CLI, and framework-neutral/React clients.
 
