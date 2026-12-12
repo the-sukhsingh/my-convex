@@ -85,6 +85,8 @@ enum Command {
         entered: oneshot::Sender<()>,
         release: std::sync::mpsc::Receiver<()>,
     },
+    #[cfg(test)]
+    SlowSchemaReader(oneshot::Sender<()>),
 }
 
 #[derive(Clone)]
@@ -300,8 +302,11 @@ async fn run_owner(
 ) {
     let mut finished = None;
     let (mut busy, mut pending, mut reader_live) = (false, true, true);
+    let mut cancelling = false;
     let mut after = (String::new(), String::new());
     let mut retry_at = std::time::Instant::now();
+    let mut interrupt_tick = tokio::time::interval(std::time::Duration::from_millis(10));
+    interrupt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if !busy
             && pending
@@ -330,6 +335,7 @@ async fn run_owner(
             command = receiver.recv() => match command { Some(command) => command, None => break },
             page = reader.results.recv(), if reader_live && finished.is_none() => {
                 busy = false;
+                cancelling = false;
                 pending = true;
                 match page {
                     Some(page) => match engine.apply_schema_page(&page) {
@@ -342,6 +348,10 @@ async fn run_owner(
                 continue;
             },
             _ = tokio::time::sleep(std::time::Duration::from_secs(1)), if pending && !busy && reader_live && finished.is_none() => continue,
+            _ = interrupt_tick.tick(), if busy && cancelling && finished.is_none() => {
+                reader.retry_cancellation();
+                continue;
+            },
         };
         match command {
             Command::StageSchema {
@@ -367,11 +377,18 @@ async fn run_owner(
                 reply,
             } => {
                 if !reply.is_closed() {
-                    let _ = reply.send(if cancel {
+                    let result = if cancel {
                         engine.cancel_schema_stage(&tenant, &id)
                     } else {
                         engine.schema_stage(&tenant, &id)
-                    });
+                    };
+                    if cancel
+                        && let Ok(job) = &result
+                        && job.state == crate::StageState::Cancelled
+                    {
+                        cancelling |= reader.cancel(tenant.id(), &id);
+                    }
+                    let _ = reply.send(result);
                 }
             }
             Command::DeploySchema {
@@ -452,6 +469,7 @@ async fn run_owner(
                 // command before dropping the database and acknowledging.
                 receiver.close();
                 finished = Some(reply);
+                reader.stop();
             }
             #[cfg(test)]
             Command::Barrier { entered, release } => {
@@ -466,6 +484,10 @@ async fn run_owner(
                         .is_ok()
                 );
             }
+            #[cfg(test)]
+            Command::SlowSchemaReader(entered) => {
+                assert!(reader.submit(ReaderCommand::SlowNext(entered)).is_ok());
+            }
         }
     }
     drop(reader); // Join the read connection before acknowledging shutdown.
@@ -478,6 +500,140 @@ async fn run_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn staged_request() -> SchemaDeployment {
+        SchemaDeployment {
+            request_id: "interruptible".into(),
+            expected_version: "0".into(),
+            schema: serde_json::json!({"version":1,"tables":{"events":{"kind":"immutable-events","events":{"visit":{"type":"object","fields":{}}}}}}),
+        }
+    }
+
+    async fn slow_schema_reader(owner: &Coordinator) -> oneshot::Receiver<()> {
+        let (entered, ready) = oneshot::channel();
+        owner
+            .sender
+            .try_send(Command::SlowSchemaReader(entered))
+            .unwrap();
+        ready
+    }
+
+    async fn await_active(owner: &Coordinator, tenant: TenantContext) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let job = owner
+                    .schema_stage(tenant.clone(), "interruptible".into(), false)
+                    .await
+                    .unwrap();
+                match job.state {
+                    crate::StageState::Active => break,
+                    crate::StageState::Validating => {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await
+                    }
+                    _ => panic!("unexpected terminal state: {:?}", job.error_code),
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_interrupts_native_history_work_and_allows_another_tenant_to_deploy() {
+        let (owner, worker) = Coordinator::start(":memory:", 16).unwrap();
+        let active = owner
+            .deploy_schema(tenant(), staged_request())
+            .await
+            .unwrap();
+        let candidate = SchemaDeployment {
+            expected_version: "1".into(),
+            ..staged_request()
+        };
+        let ready = slow_schema_reader(&owner).await;
+        owner.stage_schema(tenant(), candidate).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        let other = TenantContext::new("two").unwrap();
+        owner
+            .stage_schema(other.clone(), staged_request())
+            .await
+            .unwrap();
+        // Give the native query time to enter execution; this test must stop
+        // real DuckDB work rather than merely discard an unstarted page.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            owner
+                .schema_stage(other.clone(), "interruptible".into(), false)
+                .await
+                .unwrap()
+                .state,
+            crate::StageState::Validating
+        );
+        let cancelled = owner
+            .schema_stage(tenant(), "interruptible".into(), true)
+            .await
+            .unwrap();
+        assert_eq!(cancelled.state, crate::StageState::Cancelled);
+        let receipt = owner
+            .ingest(tenant(), "during-cancellation".into(), vec![event()])
+            .await
+            .unwrap();
+        assert_eq!(receipt.inserted, 1);
+        await_active(&owner, other).await;
+        assert_eq!(
+            owner
+                .schema_stage(tenant(), "interruptible".into(), false)
+                .await
+                .unwrap()
+                .state,
+            crate::StageState::Cancelled
+        );
+        assert_eq!(
+            owner
+                .schema_status(tenant())
+                .await
+                .unwrap()
+                .active
+                .unwrap()
+                .version,
+            active.version
+        );
+        worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_interrupts_native_history_work_and_preserves_the_pending_job_for_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("interrupted.duckdb");
+        let (owner, worker) = Coordinator::start(&path, 8).unwrap();
+        let ready = slow_schema_reader(&owner).await;
+        owner
+            .stage_schema(tenant(), staged_request())
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let mut db = Engine::open(&path).unwrap();
+            let job = db.schema_stage(&tenant(), "interruptible").unwrap();
+            assert_eq!(job.state, crate::StageState::Validating);
+            assert_eq!(job.validated_events, "0");
+            assert!(job.receipt.is_none());
+            assert_eq!(db.snapshot().unwrap().commit_id(), "0");
+        }
+        let (owner, worker) = Coordinator::start(&path, 8).unwrap();
+        await_active(&owner, tenant()).await;
+        worker.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn ingestion_and_queries_progress_while_the_schema_reader_is_blocked() {

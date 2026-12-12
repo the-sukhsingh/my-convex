@@ -7,7 +7,11 @@ use crate::{
 use duckdb::{Connection, params};
 use std::{
     collections::VecDeque,
-    sync::mpsc::{SyncSender, sync_channel},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{SyncSender, sync_channel},
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -20,24 +24,89 @@ pub(crate) enum ReaderCommand {
         entered: tokio::sync::oneshot::Sender<()>,
         release: std::sync::mpsc::Receiver<()>,
     },
+    #[cfg(test)]
+    SlowNext(tokio::sync::oneshot::Sender<()>),
+}
+
+struct ActivePage {
+    tenant: String,
+    id: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// This handle belongs only to the read connection, never to the writer.
+struct Cancellation {
+    active: Mutex<Option<ActivePage>>,
+    interrupt: Arc<duckdb::InterruptHandle>,
+}
+impl Cancellation {
+    fn cancel(&self, key: Option<(&str, &str)>) -> bool {
+        let active = self.active.lock().unwrap();
+        if let Some(page) = active.as_ref()
+            && key.is_none_or(|(tenant, id)| page.tenant == tenant && page.id == id)
+        {
+            page.cancelled.store(true, Ordering::Release);
+            // Keep identity locked until interrupt returns. A stale request
+            // cannot interrupt a replacement job on the reused connection.
+            self.interrupt.interrupt();
+            return true;
+        }
+        false
+    }
+    fn retry(&self) {
+        let active = self.active.lock().unwrap();
+        if let Some(page) = active.as_ref()
+            && page.cancelled.load(Ordering::Acquire)
+        {
+            // DuckDB can reset an interrupt at query startup. Repeat while the
+            // same cancelled page owns the connection to cover that race.
+            self.interrupt.interrupt();
+        }
+    }
 }
 
 pub(crate) struct SchemaReader {
     sender: Option<SyncSender<ReaderCommand>>,
     pub results: mpsc::Receiver<StagePage>,
     thread: Option<JoinHandle<()>>,
+    cancellation: Arc<Cancellation>,
 }
 impl SchemaReader {
     pub fn start(connection: Connection) -> std::io::Result<Self> {
         let (sender, work) = sync_channel(1);
         let (results, received) = mpsc::channel(1);
+        let cancellation = Arc::new(Cancellation {
+            active: Mutex::new(None),
+            interrupt: connection.interrupt_handle(),
+        });
+        let control = cancellation.clone();
         let thread = std::thread::Builder::new()
             .name("analytics-schema-reader".into())
             .spawn(move || {
                 let mut sizes: VecDeque<(String, String, usize)> = VecDeque::new();
+                #[cfg(test)]
+                let mut slow_next = None;
                 while let Ok(command) = work.recv() {
                     match command {
                         ReaderCommand::Page(work) => {
+                            let cancelled = control
+                                .active
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .unwrap()
+                                .cancelled
+                                .clone();
+                            #[cfg(test)]
+                            if let Some(entered) = slow_next.take() {
+                                let entered: tokio::sync::oneshot::Sender<()> = entered;
+                                let _ = entered.send(());
+                                let _ = connection.query_row(
+                                    "SELECT sum(sin(i::DOUBLE)) FROM range(1000000000) r(i)",
+                                    [],
+                                    |row| row.get::<_, f64>(0),
+                                );
+                            }
                             // Width is stable for the immutable baseline. Keep
                             // a bounded LRU so small events do not incur one
                             // full scan/checkpoint per 128 rows indefinitely.
@@ -50,14 +119,27 @@ impl SchemaReader {
                                 sizes.push_back(entry);
                                 Ok(size)
                             } else {
-                                page_size(&connection, &work).inspect(|size| {
-                                    if sizes.len() == 16 {
-                                        sizes.pop_front();
-                                    }
-                                    sizes.push_back((work.tenant.clone(), work.id.clone(), *size));
-                                })
+                                check_cancelled(&cancelled)
+                                    .and_then(|()| page_size(&connection, &work))
+                                    .inspect(|size| {
+                                        if sizes.len() == 16 {
+                                            sizes.pop_front();
+                                        }
+                                        sizes.push_back((
+                                            work.tenant.clone(),
+                                            work.id.clone(),
+                                            *size,
+                                        ));
+                                    })
                             };
-                            let result = size.and_then(|size| scan_sized(&connection, &work, size));
+                            let result = size
+                                .and_then(|size| scan_sized(&connection, &work, size, &cancelled));
+                            let result = if cancelled.load(Ordering::Acquire) {
+                                Err("cancelled")
+                            } else {
+                                result
+                            };
+                            control.active.lock().unwrap().take();
                             if results.blocking_send(StagePage { work, result }).is_err() {
                                 break;
                             }
@@ -67,6 +149,8 @@ impl SchemaReader {
                             let _ = entered.send(());
                             let _ = release.recv();
                         }
+                        #[cfg(test)]
+                        ReaderCommand::SlowNext(entered) => slow_next = Some(entered),
                     }
                 }
             })?;
@@ -74,21 +158,57 @@ impl SchemaReader {
             sender: Some(sender),
             results: received,
             thread: Some(thread),
+            cancellation,
         })
     }
     pub fn submit(&self, command: ReaderCommand) -> Result<(), ()> {
-        self.sender
+        let mut active = self.cancellation.active.lock().unwrap();
+        let page = match &command {
+            ReaderCommand::Page(work) => {
+                if active.is_some() {
+                    return Err(());
+                }
+                *active = Some(ActivePage {
+                    tenant: work.tenant.clone(),
+                    id: work.id.clone(),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                });
+                true
+            }
+            #[cfg(test)]
+            _ => false,
+        };
+        let result = self
+            .sender
             .as_ref()
             .ok_or(())?
             .try_send(command)
-            .map_err(|_| ())
+            .map_err(|_| ());
+        if result.is_err() && page {
+            active.take();
+        }
+        result
+    }
+    pub fn cancel(&self, tenant: &str, id: &str) -> bool {
+        self.cancellation.cancel(Some((tenant, id)))
+    }
+    pub fn retry_cancellation(&self) {
+        self.cancellation.retry();
+    }
+    pub fn stop(&self) {
+        self.cancellation.cancel(None);
     }
 }
 impl Drop for SchemaReader {
     fn drop(&mut self) {
         self.sender.take();
         self.results.close(); // Unblock a sender before joining the native thread.
+        self.stop();
         if let Some(thread) = self.thread.take() {
+            while !thread.is_finished() {
+                self.retry_cancellation();
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
             let _ = thread.join();
         }
     }
@@ -109,14 +229,24 @@ pub(crate) fn scan(
     connection: &Connection,
     work: &StageWork,
 ) -> Result<StageProgress, &'static str> {
-    scan_sized(connection, work, 128)
+    scan_sized(connection, work, 128, &AtomicBool::new(false))
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<(), &'static str> {
+    if cancelled.load(Ordering::Acquire) {
+        Err("cancelled")
+    } else {
+        Ok(())
+    }
 }
 
 fn scan_sized(
     connection: &Connection,
     work: &StageWork,
     page_size: usize,
+    cancelled: &AtomicBool,
 ) -> Result<StageProgress, &'static str> {
+    check_cancelled(cancelled)?;
     let schema = SchemaDefinition::parse(
         &serde_json::from_str(&work.schema_json).map_err(|_| "invalid_catalog")?,
     )
@@ -149,6 +279,7 @@ fn scan_sized(
     };
     let mut budget = 4_000_000;
     while let Some(row) = rows.next().map_err(|_| "reader_error")? {
+        check_cancelled(cancelled)?;
         let id: String = row.get(0).map_err(|_| "reader_error")?;
         let name: String = row.get(1).map_err(|_| "reader_error")?;
         let properties: String = row.get(2).map_err(|_| "reader_error")?;
@@ -176,4 +307,60 @@ fn scan_sized(
     }
     progress.done = true;
     Ok(progress)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+
+    fn work(id: &str) -> StageWork {
+        StageWork {
+            tenant: "one".into(), id: id.into(), after: String::new(), baseline: 0,
+            schema_json: serde_json::json!({"version":1,"tables":{"events":{"kind":"immutable-events","events":{"visit":{"type":"object","fields":{}}}}}}).to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_queued_page_skips_it_and_never_interrupts_a_replacement() {
+        let db = Engine::open(":memory:").unwrap();
+        let mut reader = SchemaReader::start(db.schema_reader_connection().unwrap()).unwrap();
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        reader
+            .submit(ReaderCommand::Barrier {
+                entered,
+                release: wait,
+            })
+            .unwrap();
+        ready.await.unwrap();
+        reader.submit(ReaderCommand::Page(work("old"))).unwrap();
+        reader.cancel("different-tenant", "old");
+        assert!(
+            !reader
+                .cancellation
+                .active
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .cancelled
+                .load(Ordering::Acquire)
+        );
+        reader.cancel("one", "old");
+        release.send(()).unwrap();
+        let page = tokio::time::timeout(Duration::from_secs(5), reader.results.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(page.result, Err("cancelled")));
+        reader.submit(ReaderCommand::Page(work("new"))).unwrap();
+        reader.cancel("one", "old");
+        reader.retry_cancellation();
+        let page = tokio::time::timeout(Duration::from_secs(5), reader.results.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(page.result.unwrap().done);
+    }
 }
