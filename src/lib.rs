@@ -6,6 +6,8 @@ mod engine;
 mod model;
 mod schema_catalog;
 mod schema_definition;
+mod schema_reader;
+mod schema_staging;
 pub mod server;
 mod subscription;
 
@@ -17,4 +19,5 @@ pub use model::{
     TimeseriesRow,
 };
 pub use schema_catalog::{DeployedSchema, SchemaDeployment, SchemaReceipt, SchemaStatus};
+pub use schema_staging::{SchemaStage, StageReceipt, StageState};
 pub use subscription::Subscription;

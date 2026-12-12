@@ -1,6 +1,9 @@
 use std::{collections::BTreeMap, path::Path};
 
-use crate::{SchemaDeployment, SchemaReceipt, SchemaStatus, schema_catalog};
+use crate::schema_staging::{StagePage, StageWork};
+use crate::{
+    SchemaDeployment, SchemaReceipt, SchemaStage, SchemaStatus, schema_catalog, schema_staging,
+};
 use duckdb::{Connection, OptionalExt, params};
 use sha2::{Digest, Sha256};
 
@@ -36,10 +39,13 @@ impl Engine {
             )?;
             if version == 1 {
                 transaction.execute_batch(include_str!("schema_v2.sql"))?;
-            } else if version != 2 {
+            } else if version != 2 && version != 3 {
                 return Err(AnalyticsError::InvalidInput(format!(
                     "unsupported database schema version {version}"
                 )));
+            }
+            if version <= 2 {
+                transaction.execute_batch(include_str!("schema_v3.sql"))?;
             }
             transaction.commit()?;
         }
@@ -156,8 +162,12 @@ impl Engine {
              INSERT INTO events
                 (tenant_id, event_id, subject_id, event_name, event_time_ms,
                  amount_micros, properties_json, payload_hash)
-                SELECT * FROM new_events;",
+                SELECT * FROM new_events;
+             INSERT INTO event_ingestion_commits
+                SELECT tenant_id, event_id, (SELECT commit_id + 1 FROM catalog WHERE singleton = true) FROM new_events;",
         )?;
+
+        schema_staging::validate_incoming(&transaction, tenant, events)?;
 
         #[cfg(test)]
         if self.fail_after_source {
@@ -219,6 +229,66 @@ impl Engine {
     ) -> Result<SchemaStatus, AnalyticsError> {
         let tx = self.connection.transaction()?;
         schema_catalog::status(&tx, tenant)
+    }
+
+    pub fn stage_schema(
+        &mut self,
+        tenant: &TenantContext,
+        request: &SchemaDeployment,
+    ) -> Result<SchemaStage, AnalyticsError> {
+        let tx = self.connection.transaction()?;
+        let job = schema_staging::start(&tx, tenant, request)?;
+        tx.commit()?;
+        Ok(job)
+    }
+    pub fn schema_stage(
+        &mut self,
+        tenant: &TenantContext,
+        id: &str,
+    ) -> Result<SchemaStage, AnalyticsError> {
+        let tx = self.connection.transaction()?;
+        schema_staging::get(&tx, tenant, id)
+    }
+    pub fn cancel_schema_stage(
+        &mut self,
+        tenant: &TenantContext,
+        id: &str,
+    ) -> Result<SchemaStage, AnalyticsError> {
+        let tx = self.connection.transaction()?;
+        let job = schema_staging::cancel(&tx, tenant, id)?;
+        tx.commit()?;
+        Ok(job)
+    }
+    pub(crate) fn schema_reader_connection(&self) -> Result<Connection, AnalyticsError> {
+        Ok(self.connection.try_clone()?)
+    }
+    pub(crate) fn next_schema_work(
+        &mut self,
+        after: &(String, String),
+    ) -> Result<Option<StageWork>, AnalyticsError> {
+        let tx = self.connection.transaction()?;
+        schema_staging::next(&tx, after)
+    }
+    pub(crate) fn apply_schema_page(
+        &mut self,
+        page: &StagePage,
+    ) -> Result<Option<String>, AnalyticsError> {
+        let tx = self.connection.transaction()?;
+        let result = schema_staging::apply(&tx, page)?;
+        #[cfg(test)]
+        if self.fail_after_schema && result.is_some() {
+            return Err(AnalyticsError::InvalidInput(
+                "injected staged activation failure".into(),
+            ));
+        }
+        tx.commit()?;
+        Ok(result)
+    }
+    pub(crate) fn fail_schema_reader(&mut self) -> Result<(), AnalyticsError> {
+        let tx = self.connection.transaction()?;
+        schema_staging::reader_failed(&tx)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn deploy_schema(
@@ -349,6 +419,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn forward_guard_failure_rolls_back_with_a_rejected_source_transaction() {
+        let mut engine = Engine::open(":memory:").unwrap();
+        let tenant = TenantContext::new("one").unwrap();
+        let request = SchemaDeployment {
+            request_id: "stage".into(),
+            expected_version: "0".into(),
+            schema: serde_json::json!({"version":1,"tables":{"events":{"kind":"immutable-events","events":{"visit":{"type":"object","fields":{}}}}}}),
+        };
+        engine.stage_schema(&tenant, &request).unwrap();
+        let event = Event {
+            event_id: "bad-for-candidate".into(),
+            subject_id: "user".into(),
+            event: "visit".into(),
+            event_time_ms: 1,
+            amount_micros: None,
+            properties: serde_json::json!({"extra":true})
+                .as_object()
+                .unwrap()
+                .clone(),
+        };
+        engine.fail_after_source = true;
+        assert!(
+            engine
+                .ingest(&tenant, "write", std::slice::from_ref(&event))
+                .is_err()
+        );
+        assert_eq!(
+            engine.schema_stage(&tenant, "stage").unwrap().state,
+            crate::StageState::Validating
+        );
+        assert_eq!(engine.snapshot().unwrap().commit_id(), "0");
+        engine.fail_after_source = false;
+        assert_eq!(
+            engine.ingest(&tenant, "write", &[event]).unwrap().inserted,
+            1
+        );
+        assert_eq!(
+            engine.schema_stage(&tenant, "stage").unwrap().state,
+            crate::StageState::Failed
+        );
+    }
+
+    #[test]
+    fn staged_activation_progress_receipt_and_catalog_roll_back_together() {
+        let mut engine = Engine::open(":memory:").unwrap();
+        let tenant = TenantContext::new("one").unwrap();
+        let request = SchemaDeployment {
+            request_id: "stage".into(),
+            expected_version: "0".into(),
+            schema: serde_json::json!({"version":1,"tables":{"events":{"kind":"immutable-events","events":{"visit":{"type":"object","fields":{}}}}}}),
+        };
+        engine.stage_schema(&tenant, &request).unwrap();
+        let work = engine
+            .next_schema_work(&(String::new(), String::new()))
+            .unwrap()
+            .unwrap();
+        let result = crate::schema_reader::scan(&engine.schema_reader_connection().unwrap(), &work);
+        let page = StagePage { work, result };
+        engine.fail_after_schema = true;
+        assert!(engine.apply_schema_page(&page).is_err());
+        let job = engine.schema_stage(&tenant, "stage").unwrap();
+        assert_eq!(job.state, crate::StageState::Validating);
+        assert!(job.receipt.is_none());
+        assert!(engine.schema_status(&tenant).unwrap().active.is_none());
+        assert_eq!(engine.snapshot().unwrap().commit_id(), "0");
+        engine.fail_after_schema = false;
+        assert_eq!(
+            engine.apply_schema_page(&page).unwrap().as_deref(),
+            Some("1")
+        );
+        assert!(engine.apply_schema_page(&page).unwrap().is_none());
+        assert_eq!(engine.snapshot().unwrap().commit_id(), "1");
+    }
+
+    #[test]
     fn failure_after_schema_writes_rolls_back_catalog_receipt_journal_and_commit() {
         let mut engine = Engine::open(":memory:").unwrap();
         let tenant = TenantContext::new("tenant").unwrap();
@@ -396,7 +541,13 @@ mod tests {
                 .ingest(&tenant, "request", std::slice::from_ref(&event))
                 .is_err()
         );
-        for table in ["events", "minute_rollups", "receipts", "change_journal"] {
+        for table in [
+            "events",
+            "minute_rollups",
+            "receipts",
+            "change_journal",
+            "event_ingestion_commits",
+        ] {
             let count: i64 = engine
                 .connection
                 .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {

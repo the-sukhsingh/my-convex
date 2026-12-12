@@ -136,7 +136,6 @@ pub(crate) fn deploy(
 ) -> Result<SchemaReceipt, AnalyticsError> {
     let expected = request.validate()?;
     let definition = SchemaDefinition::parse(&request.schema)?;
-    let json = serde_json::to_string(&request.schema)?;
     let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
     let payload_hash = hash(&serde_json::to_vec(&(expected, &request.schema))?);
     let previous = tx.query_row(
@@ -168,10 +167,35 @@ pub(crate) fn deploy(
             "active schema version changed; fetch the current version before deploying".into(),
         ));
     }
-    let version = current
+    let validated_events = validate_existing(tx, tenant, &definition, ScanLimits::default())?;
+    let receipt = publish(tx, tenant, &request.schema, expected, validated_events)?;
+    tx.execute(
+        "INSERT INTO schema_receipts VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params![
+            tenant.id(),
+            request.request_id,
+            payload_hash,
+            receipt.version.parse::<i64>().unwrap(),
+            receipt.commit_id.parse::<i64>().unwrap(),
+            receipt.schema_hash,
+            validated_events
+        ],
+    )?;
+    Ok(receipt)
+}
+
+pub(crate) fn publish(
+    tx: &Transaction<'_>,
+    tenant: &TenantContext,
+    schema: &Value,
+    expected: i64,
+    validated_events: u64,
+) -> Result<SchemaReceipt, AnalyticsError> {
+    let version = expected
         .checked_add(1)
         .ok_or_else(|| AnalyticsError::SchemaLimit("schema version exhausted".into()))?;
-    let validated_events = validate_existing(tx, tenant, &definition, ScanLimits::default())?;
+    let json = serde_json::to_string(schema)?;
+    let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
     let schema_hash = hash(json.as_bytes());
     tx.execute(
         "UPDATE catalog SET commit_id = commit_id + 1 WHERE singleton = true",
@@ -185,18 +209,6 @@ pub(crate) fn deploy(
     tx.execute(
         "INSERT INTO schema_deployments VALUES (?, ?, ?, ?, ?)",
         params![tenant.id(), version, json, schema_hash, commit],
-    )?;
-    tx.execute(
-        "INSERT INTO schema_receipts VALUES (?, ?, ?, ?, ?, ?, ?)",
-        params![
-            tenant.id(),
-            request.request_id,
-            payload_hash,
-            version,
-            commit,
-            schema_hash,
-            validated_events
-        ],
     )?;
     tx.execute("INSERT INTO change_journal (commit_id, tenant_id, min_event_time_ms, max_event_time_ms, inserted, kind)
         VALUES (?, ?, 0, 253402300799999, 0, 'schema')", params![commit, tenant.id()])?;
