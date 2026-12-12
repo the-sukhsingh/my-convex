@@ -85,7 +85,7 @@ fn init_auth(path: &str, tenant: &str) -> Result<(), Box<dyn Error>> {
     let mut random = [0u8; 32];
     getrandom::fill(&mut random).map_err(|_| std::io::Error::other("OS randomness unavailable"))?;
     let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-    let config = json!({"keys":[{"token":token,"tenantId":tenant,"permissions":["ingest","read"]}],"allowedOrigins":[]});
+    let config = json!({"keys":[{"token":token,"tenantId":tenant,"permissions":["ingest","read","deploy"]}],"allowedOrigins":[]});
     let target = Path::new(path);
     if let Some(parent) = target
         .parent()

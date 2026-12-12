@@ -17,6 +17,8 @@ const BOTH_A: &str = "synthetic-tenant-a-read-write-0000000000";
 const BOTH_B: &str = "synthetic-tenant-b-read-write-0000000000";
 const INGEST_ONLY: &str = "synthetic-tenant-a-ingest-only-000000000";
 const READ_ONLY: &str = "synthetic-tenant-a-read-only-00000000000";
+const DEPLOY_ONLY: &str = "synthetic-tenant-a-deploy-only-000000000";
+const DEPLOY_B: &str = "synthetic-tenant-b-deploy-only-000000000";
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 struct TestServer {
@@ -36,7 +38,9 @@ impl TestServer {
             {"token":BOTH_A,"tenantId":"a","permissions":["read","ingest"]},
             {"token":BOTH_B,"tenantId":"b","permissions":["read","ingest"]},
             {"token":INGEST_ONLY,"tenantId":"a","permissions":["ingest"]},
-            {"token":READ_ONLY,"tenantId":"a","permissions":["read"]}
+            {"token":READ_ONLY,"tenantId":"a","permissions":["read"]},
+            {"token":DEPLOY_ONLY,"tenantId":"a","permissions":["deploy"]},
+            {"token":DEPLOY_B,"tenantId":"b","permissions":["deploy"]}
         ],"allowedOrigins":["http://localhost:5173"]})
             .to_string()
             .as_bytes(),
@@ -129,6 +133,216 @@ fn query() -> Value {
 }
 fn event(id: &str, time: i64) -> Value {
     json!({"eventId":id,"subjectId":"user","event":"visit","eventTimeMs":time,"amountMicros":"7"})
+}
+
+fn schema_manifest(fields: Value) -> Value {
+    json!({"version":1,"tables":{"events":{"kind":"immutable-events","events":{"visit":{"type":"object","fields":fields}}}}})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_admin_permissions_and_raw_http_validation_are_enforced() {
+    let server = TestServer::start(ServerOptions::default()).await;
+    let url = format!("{}/v1/schema", server.base);
+    assert_eq!(server.client.get(&url).send().await.unwrap().status(), 401);
+    for token in [BOTH_A, INGEST_ONLY, READ_ONLY] {
+        assert_eq!(
+            server
+                .client
+                .get(&url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            server
+                .client
+                .post(&url)
+                .bearer_auth(token)
+                .header("Content-Type", "application/json")
+                .body("bad json")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    let request = json!({"requestId":"schema-1","expectedVersion":"0","schema":schema_manifest(json!({"plan":{"type":"Unicode string"}}))});
+    let initial: Value = server
+        .client
+        .get(&url)
+        .bearer_auth(DEPLOY_ONLY)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(initial["active"].is_null());
+    let receipt: Value = server
+        .client
+        .post(&url)
+        .bearer_auth(DEPLOY_ONLY)
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(receipt["version"], "1");
+    assert_eq!(server.query(DEPLOY_ONLY).await.status(), 403);
+    let mut valid = event("valid", 1);
+    valid["properties"] = json!({"plan":"pro"});
+    let mut invalid = event("invalid", 1);
+    invalid["properties"] = json!({"plan":12,"secret":"do not echo"});
+    let response = server
+        .ingest(BOTH_A, "batch", json!([valid.clone(), invalid.clone()]))
+        .await;
+    assert_eq!(response.status(), 400);
+    let failure: Value = response.json().await.unwrap();
+    assert_eq!(failure["error"]["code"], "schema_validation_failed");
+    assert!(!failure.to_string().contains("do not echo"));
+    let rows: Value = server.query(READ_ONLY).await.json().await.unwrap();
+    assert!(rows["rows"].as_array().unwrap().is_empty());
+    assert_eq!(rows["freshThroughCommit"], receipt["commitId"]);
+    assert_eq!(
+        server
+            .ingest(BOTH_A, "batch", json!([valid]))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        server
+            .ingest(BOTH_B, "batch", json!([invalid]))
+            .await
+            .status(),
+        200
+    );
+    let other: Value = server
+        .client
+        .get(&url)
+        .bearer_auth(DEPLOY_B)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(other["active"].is_null());
+    let mut forged = request.clone();
+    forged["tenantId"] = json!("b");
+    assert_eq!(
+        server
+            .client
+            .post(&url)
+            .bearer_auth(DEPLOY_ONLY)
+            .json(&forged)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    server.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_deployments_validate_history_compare_versions_and_notify_visibility() {
+    let server = TestServer::start(ServerOptions::default()).await;
+    let url = format!("{}/v1/schema", server.base);
+    let mut old = event("old", 1);
+    old["properties"] = json!({"plan":"pro"});
+    server
+        .ingest(BOTH_A, "old", json!([old]))
+        .await
+        .error_for_status()
+        .unwrap();
+    let mut socket = server.subscribe(READ_ONLY).await;
+    let initial = message(&mut socket).await;
+    assert_eq!(initial["result"]["rows"][0]["count"], "1");
+    let first = json!({"requestId":"schema","expectedVersion":"0","schema":schema_manifest(json!({"plan":{"type":"Unicode string"}}))});
+    let receipt: Value = server
+        .client
+        .post(&url)
+        .bearer_auth(DEPLOY_ONLY)
+        .json(&first)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(receipt["validatedEvents"], 1);
+    let advance = message(&mut socket).await;
+    assert_eq!(advance["type"], "advance");
+    assert_eq!(advance["freshThroughCommit"], receipt["commitId"]);
+    let replay: Value = server
+        .client
+        .post(&url)
+        .bearer_auth(DEPLOY_ONLY)
+        .json(&first)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay["commitId"], receipt["commitId"]);
+    assert_eq!(replay["replayed"], true);
+    let incompatible = json!({"requestId":"bad","expectedVersion":"1","schema":schema_manifest(json!({"plan":{"type":"finite number"}}))});
+    let response = server
+        .client
+        .post(&url)
+        .bearer_auth(DEPLOY_ONLY)
+        .json(&incompatible)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 409);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["code"],
+        "schema_incompatible"
+    );
+    let mut stale = first.clone();
+    stale["requestId"] = json!("stale");
+    let response = server
+        .client
+        .post(&url)
+        .bearer_auth(DEPLOY_ONLY)
+        .json(&stale)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 409);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["code"],
+        "schema_version_conflict"
+    );
+    let active: Value = server
+        .client
+        .get(&url)
+        .bearer_auth(DEPLOY_ONLY)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(active["active"]["schema"], first["schema"]);
+    assert_eq!(active["freshThroughCommit"], receipt["commitId"]);
+    socket.close(None).await.unwrap();
+    server.finish().await;
 }
 
 async fn message(socket: &mut Socket) -> Value {

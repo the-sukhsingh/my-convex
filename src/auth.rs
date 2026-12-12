@@ -10,6 +10,7 @@ use crate::{AnalyticsError, TenantContext};
 pub enum Permission {
     Ingest,
     Read,
+    Deploy,
 }
 
 #[derive(Clone, Copy, Debug, thiserror::Error)]
@@ -42,6 +43,7 @@ struct Key {
     tenant: TenantContext,
     ingest: bool,
     read: bool,
+    deploy: bool,
 }
 
 pub struct AuthConfig {
@@ -94,6 +96,10 @@ impl AuthConfig {
                     .permissions
                     .iter()
                     .any(|p| matches!(p, Permission::Read)),
+                deploy: raw
+                    .permissions
+                    .iter()
+                    .any(|p| matches!(p, Permission::Deploy)),
             });
         }
         Ok(Self {
@@ -121,6 +127,7 @@ impl AuthConfig {
         let permitted = match permission {
             Permission::Ingest => key.ingest,
             Permission::Read => key.read,
+            Permission::Deploy => key.deploy,
         };
         if !permitted {
             return Err(AuthFailure::Forbidden);
