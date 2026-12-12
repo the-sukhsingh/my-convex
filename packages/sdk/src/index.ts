@@ -10,3 +10,4 @@ export { ApiError, TransportError, ProtocolError } from "./protocol.js";
 export type { QueryResult, TimeseriesRow, IngestReceipt } from "./protocol.js";
 export { QuerySubscription } from "./subscription.js";
 export type { SubscriptionOptions, SubscriptionState, SubscriptionStatus } from "./subscription.js";
+export type { DeploymentOptions, DeployedSchema, SchemaReceipt, SchemaStatus } from "./deployment.js";

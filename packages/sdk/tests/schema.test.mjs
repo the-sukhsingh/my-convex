@@ -52,7 +52,7 @@ test("validators reject lossy JSON, custom objects, getters, symbols and deeply 
   assert.deepEqual(v.object({ a: v.optional(v.string()) }).parse({ a: undefined }), {});
 });
 
-test("schema descriptors are frozen and do not claim to configure server storage", () => {
+test("schema descriptors are frozen versioned data without local storage side effects", () => {
   const descriptor = schema.toJSON();
   assert.equal(descriptor.tables.events.kind, "immutable-events");
   assert.equal(descriptor.tables.events.events.purchase.type, "object");

@@ -31,7 +31,7 @@ export type EventInput<E extends Readonly<Record<string, Validator<unknown>>>> =
 export interface Schema<E extends Readonly<Record<string, Validator<unknown>>>> {
   readonly events: EventTable<E>;
   parseEvent(value: unknown): EventInput<E>;
-  /** Informational artifact only; version 1 does not deploy/enforce this catalog. */
+  /** Versioned, data-only descriptor accepted by client.deploySchema(). */
   toJSON(): Readonly<Record<string, unknown>>;
 }
 export type InferEvent<S extends { parseEvent(value: unknown): unknown }> = ReturnType<S["parseEvent"]>;
