@@ -6,6 +6,9 @@ import type { SubscriptionOptions } from "./subscription.js";
 import { plainObject, ValidationError } from "./values.js";
 import { deploymentArgs, parseSchemaReceipt, parseSchemaStatus } from "./deployment.js";
 import type { DeploymentOptions, SchemaReceipt, SchemaStatus } from "./deployment.js";
+import { parseSchemaStage, pollDelay } from "./staging.js";
+import type { SchemaStage, StageWaitOptions } from "./staging.js";
+import { identifier } from "./values.js";
 
 export interface ClientOptions {
   readonly url: string;
@@ -53,6 +56,42 @@ export class AnalyticsClient {
   getSchema(options: RequestOptions = {}): Promise<SchemaStatus> {
     this.#assertOpen();
     return this.#http("/v1/schema", "GET", undefined, parseSchemaStatus, false, options);
+  }
+  stageSchema(schema: { toJSON(): Readonly<Record<string, unknown>> }, args: DeploymentOptions,
+    options: RequestOptions = {}): Promise<SchemaStage> {
+    this.#assertOpen();
+    const body = boundedJSON(deploymentArgs(schema, args), 1_048_576);
+    const id = args.requestId;
+    return this.#http("/v1/schema/stages", "POST", body, value => parseSchemaStage(value, id), true, options);
+  }
+  getSchemaStage(requestId: string, options: RequestOptions = {}): Promise<SchemaStage> {
+    this.#assertOpen(); identifier(requestId, "$.requestId");
+    return this.#http(`/v1/schema/stages?requestId=${encodeURIComponent(requestId)}`, "GET", undefined, value => parseSchemaStage(value, requestId), false, options);
+  }
+  cancelSchemaStage(requestId: string, options: RequestOptions = {}): Promise<SchemaStage> {
+    this.#assertOpen(); identifier(requestId, "$.requestId");
+    return this.#http("/v1/schema/stages/cancel", "POST", boundedJSON({ requestId }, 1024), value => parseSchemaStage(value, requestId), true, options);
+  }
+  /** Waits without a global deployment deadline. Aborting stops polling, not the job. */
+  async waitForSchemaStage(requestId: string, options: StageWaitOptions = {}): Promise<SchemaStage> {
+    this.#assertOpen();
+    const interval = options.pollIntervalMs ?? 250;
+    if (!Number.isSafeInteger(interval) || interval < 1 || interval > 30_000) throw new RangeError("pollIntervalMs must be 1–30000");
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    this.#requests.add(controller);
+    options.signal?.addEventListener("abort", abort, { once: true });
+    if (options.signal?.aborted) controller.abort();
+    try {
+      for (;;) {
+        const job = await this.getSchemaStage(requestId, { signal: controller.signal });
+        if (job.state !== "validating") return job;
+        await pollDelay(interval, controller.signal);
+      }
+    } finally {
+      options.signal?.removeEventListener("abort", abort);
+      this.#requests.delete(controller);
+    }
   }
   watchQuery<A>(reference: QueryReference<A>, args: A, options: SubscriptionOptions = {}): QuerySubscription<A> {
     this.#assertOpen();
