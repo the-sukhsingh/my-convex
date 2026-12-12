@@ -1,0 +1,10 @@
+/target/
+/data/
+/benchmark-results/
+*.duckdb
+*.duckdb.wal
+*.db
+*.db.wal
+.env
+.env.*
+!.env.example
