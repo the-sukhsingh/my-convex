@@ -103,7 +103,7 @@ Descriptor format 1 supports the SDK's single immutable `events` table. Event de
 
 Existing rows are read in keyset pages of 64. Time checks happen between native queries/rows; they do not interrupt a running native scan, enforce a native memory ceiling, or guarantee a five-second wall-clock response. Repeated native page queries and sorting still need large-table profiling. The owner queue is occupied during validation, so reads and ingestion can be delayed/rejected. These limits are hard prototype gates, not tested capacity targets. There is no sampling or successful partial validation.
 
-A synchronous deployment above these limits fails safely; submit a background job instead. Native cancellation, stronger scheduling guarantees, scan sharing, and data migration jobs remain future work. The schema currently validates JSON properties; it does not create typed physical columns, indexes, dimension tables, retention rules, or executable functions. Unused old schema versions cannot currently be pruned.
+A synchronous deployment above these limits fails safely; submit a background job instead. Background jobs support native reader interruption on explicit cancellation/shutdown; synchronous operations still cannot be forcibly cancelled. Hard native deadlines, stronger scheduling guarantees, scan sharing, and data migration jobs remain future work. The schema currently validates JSON properties; it does not create typed physical columns, indexes, dimension tables, retention rules, or executable functions. Unused old schema versions cannot currently be pruned.
 
 ## Persistence upgrade and verification
 
