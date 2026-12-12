@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, path::Path};
 
+use crate::{SchemaDeployment, SchemaReceipt, SchemaStatus, schema_catalog};
 use duckdb::{Connection, OptionalExt, params};
 use sha2::{Digest, Sha256};
 
@@ -14,6 +15,8 @@ pub struct Engine {
     connection: Connection,
     #[cfg(test)]
     fail_after_source: bool,
+    #[cfg(test)]
+    fail_after_schema: bool,
 }
 
 impl Engine {
@@ -31,7 +34,9 @@ impl Engine {
                 [],
                 |row| row.get(0),
             )?;
-            if version != 1 {
+            if version == 1 {
+                transaction.execute_batch(include_str!("schema_v2.sql"))?;
+            } else if version != 2 {
                 return Err(AnalyticsError::InvalidInput(format!(
                     "unsupported database schema version {version}"
                 )));
@@ -50,6 +55,8 @@ impl Engine {
             connection,
             #[cfg(test)]
             fail_after_source: false,
+            #[cfg(test)]
+            fail_after_schema: false,
         })
     }
 
@@ -104,6 +111,10 @@ impl Engine {
             });
         }
 
+        // Request replays above return their original receipt. Every new write,
+        // including direct local/CLI ingestion, checks the current catalog inside
+        // the same transaction, before touching source, rollups or receipts.
+        schema_catalog::validate_events(&transaction, tenant, events)?;
         transaction.execute_batch("DELETE FROM incoming; DELETE FROM new_events;")?;
         {
             let mut appender = transaction.appender("incoming")?;
@@ -175,7 +186,7 @@ impl Engine {
         let duplicates = events.len() as u32 - inserted;
         if inserted > 0 {
             transaction.execute(
-                "INSERT INTO change_journal
+                "INSERT INTO change_journal (commit_id, tenant_id, min_event_time_ms, max_event_time_ms, inserted)
                  SELECT ?, ?, min(event_time_ms), max(event_time_ms), count(*) FROM new_events",
                 params![commit, tenant.id()],
             )?;
@@ -200,6 +211,34 @@ impl Engine {
             duplicates,
             replayed: false,
         })
+    }
+
+    pub fn schema_status(
+        &mut self,
+        tenant: &TenantContext,
+    ) -> Result<SchemaStatus, AnalyticsError> {
+        let tx = self.connection.transaction()?;
+        schema_catalog::status(&tx, tenant)
+    }
+
+    pub fn deploy_schema(
+        &mut self,
+        tenant: &TenantContext,
+        request: &SchemaDeployment,
+    ) -> Result<SchemaReceipt, AnalyticsError> {
+        request.validate()?;
+        let tx = self.connection.transaction()?;
+        let receipt = schema_catalog::deploy(&tx, tenant, request)?;
+        #[cfg(test)]
+        if self.fail_after_schema && !receipt.replayed {
+            return Err(AnalyticsError::InvalidInput(
+                "injected failure after schema writes".into(),
+            ));
+        }
+        if !receipt.replayed {
+            tx.commit()?;
+        }
+        Ok(receipt)
     }
 
     /// Opening a read transaction and reading catalog pins a real native
@@ -282,7 +321,7 @@ impl Snapshot {
         Ok(self.connection.query_row(
             "SELECT EXISTS (SELECT 1 FROM change_journal
              WHERE commit_id > ? AND commit_id <= ? AND tenant_id = ?
-               AND max_event_time_ms >= ? AND min_event_time_ms < ?)",
+               AND kind = 'events' AND max_event_time_ms >= ? AND min_event_time_ms < ?)",
             params![
                 after,
                 self.commit_id,
@@ -308,6 +347,36 @@ fn fingerprint(payload: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_after_schema_writes_rolls_back_catalog_receipt_journal_and_commit() {
+        let mut engine = Engine::open(":memory:").unwrap();
+        let tenant = TenantContext::new("tenant").unwrap();
+        let request = SchemaDeployment {
+            request_id: "deploy".into(),
+            expected_version: "0".into(),
+            schema: serde_json::json!({"version":1,"tables":{"events":{"kind":"immutable-events","events":{"purchase":{"type":"object","fields":{}}}}}}),
+        };
+        engine.fail_after_schema = true;
+        assert!(engine.deploy_schema(&tenant, &request).is_err());
+        for table in ["schema_deployments", "schema_receipts", "change_journal"] {
+            let count: i64 = engine
+                .connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        assert!(engine.schema_status(&tenant).unwrap().active.is_none());
+        assert_eq!(engine.snapshot().unwrap().commit_id(), "0");
+        engine.fail_after_schema = false;
+        assert_eq!(
+            engine.deploy_schema(&tenant, &request).unwrap().version,
+            "1"
+        );
+        assert_eq!(engine.snapshot().unwrap().commit_id(), "1");
+    }
 
     #[test]
     fn failure_after_source_rolls_back_all_durable_state() {
