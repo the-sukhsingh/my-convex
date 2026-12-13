@@ -14,6 +14,7 @@ mod schema_reader;
 mod schema_staging;
 pub mod server;
 mod subscription;
+mod telemetry;
 
 pub use auth::{AuthConfig, AuthFailure, Permission};
 pub use coordinator::{Coordinator, CoordinatorError, DatabaseWorker};

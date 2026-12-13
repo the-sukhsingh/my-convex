@@ -21,6 +21,7 @@ use tokio::{
     time::{Instant, MissedTickBehavior, timeout},
 };
 
+use crate::telemetry::{Counters, increment};
 use crate::{
     AnalyticsError, AuthConfig, AuthFailure, Coordinator, CoordinatorError, Event, Permission,
     TenantContext, TimeseriesQuery,
@@ -59,6 +60,8 @@ struct ServerState {
     requests: Arc<Semaphore>,
     sockets: Arc<Semaphore>,
     shutdown: watch::Sender<bool>,
+    counters: Counters,
+    started: std::time::Instant,
 }
 
 #[derive(Clone)]
@@ -99,6 +102,8 @@ impl AnalyticsServer {
                 sockets: Arc::new(Semaphore::new(options.max_websockets)),
                 options,
                 shutdown,
+                counters: Counters::default(),
+                started: std::time::Instant::now(),
             }),
         })
     }
@@ -115,6 +120,15 @@ impl AnalyticsServer {
             .layer(DefaultBodyLimit::max(1_048_576))
             .layer(middleware::from_fn_with_state(self.state.clone(), admit))
             .with_state(self.state.clone())
+    }
+
+    /// Trusted host diagnostics only; this is deliberately not a network route.
+    pub fn telemetry_snapshot(&self) -> Value {
+        json!({"type":"analytics_telemetry", "formatVersion":1, "pid":std::process::id(),
+            "elapsedMs":self.state.started.elapsed().as_secs_f64() * 1000.0,
+            "process":crate::telemetry::resources(), "counters":self.state.counters.snapshot(),
+            "gauges":{"httpActive":self.state.options.max_http_requests - self.state.requests.available_permits(),
+                "websocketsActive":self.state.options.max_websockets - self.state.sockets.available_permits()}})
     }
 
     /// Signal WebSocket tasks before awaiting Axum's graceful HTTP shutdown.
@@ -283,6 +297,7 @@ async fn admit(
     mut request: Request,
     next: Next,
 ) -> Response {
+    increment(&state.counters.http_requests);
     let (origin, repeated) = {
         let mut origins = request.headers().get_all(header::ORIGIN).iter();
         (origins.next().cloned(), origins.next().is_some())
@@ -300,6 +315,7 @@ async fn admit(
             return Err(ApiError::unavailable());
         }
         let _permit = state.requests.clone().try_acquire_owned().map_err(|_| {
+            increment(&state.counters.http_rejected);
             ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "overloaded",
@@ -332,6 +348,7 @@ async fn admit(
         timeout(state.options.http_timeout, next.run(request))
             .await
             .map_err(|_| {
+                increment(&state.counters.http_timeouts);
                 ApiError::new(
                     StatusCode::GATEWAY_TIMEOUT,
                     "deadline_exceeded",
@@ -398,7 +415,12 @@ async fn query(
     body: Result<Json<TimeseriesQuery>, JsonRejection>,
 ) -> Result<Json<crate::QueryResult>, ApiError> {
     let Json(query) = body.map_err(ApiError::invalid_json)?;
-    Ok(Json(state.owner.query(tenant, query).await?))
+    increment(&state.counters.query_attempts);
+    let result = state.owner.query(tenant, query).await;
+    if matches!(&result, Err(CoordinatorError::Busy)) {
+        increment(&state.counters.query_overloaded);
+    }
+    Ok(Json(result?))
 }
 
 async fn schema_status(
@@ -472,6 +494,7 @@ async fn subscribe(
         ));
     }
     let permit = state.sockets.clone().try_acquire_owned().map_err(|_| {
+        increment(&state.counters.socket_limit_rejected);
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "overloaded",
@@ -486,6 +509,7 @@ async fn subscribe(
         .max_write_buffer_size(MAX_WIRE_BYTES * 2)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
+            increment(&state.counters.socket_sessions);
             socket_session(state, socket).await
         }))
 }
@@ -549,8 +573,14 @@ async fn socket_read<T>(
     state: &ServerState,
     socket: &mut WebSocket,
     shutdown: &mut watch::Receiver<bool>,
+    refreshing: bool,
     read: impl std::future::Future<Output = Result<T, CoordinatorError>>,
 ) -> Option<T> {
+    increment(if refreshing {
+        &state.counters.refresh_attempts
+    } else {
+        &state.counters.setup_attempts
+    });
     let mut read = Box::pin(timeout(state.options.http_timeout, read));
     loop {
         if *shutdown.borrow() {
@@ -574,13 +604,24 @@ async fn socket_read<T>(
                 drop(read);
                 match result {
                     Ok(Ok(result)) => return Some(result),
-                    Ok(Err(error)) => fail(socket, error.into(), state.options.send_timeout).await,
-                    Err(_) => fail(socket, ApiError::new(StatusCode::GATEWAY_TIMEOUT, "deadline_exceeded", "subscription evaluation timed out"), state.options.send_timeout).await,
+                    Ok(Err(error)) => {
+                        match &error {
+                            CoordinatorError::Busy => increment(if refreshing { &state.counters.refresh_overloaded } else { &state.counters.setup_overloaded }),
+                            CoordinatorError::ReadDeadlineExceeded => increment(&state.counters.socket_native_deadlines),
+                            CoordinatorError::Database(_) => increment(&state.counters.socket_database_errors),
+                            _ => {},
+                        }
+                        fail(socket, error.into(), state.options.send_timeout).await;
+                    }
+                    Err(_) => {
+                        increment(&state.counters.socket_transport_deadlines);
+                        fail(socket, ApiError::new(StatusCode::GATEWAY_TIMEOUT, "deadline_exceeded", "subscription evaluation timed out"), state.options.send_timeout).await;
+                    }
                 }
                 return None;
             }
             incoming = socket.recv() => match incoming {
-                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return None,
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => { increment(&state.counters.socket_peer_closed); return None; },
                 Some(Ok(Message::Ping(payload))) => {
                     if !matches!(timeout(state.options.send_timeout, socket.send(Message::Pong(payload))).await, Ok(Ok(()))) { return None; }
                 }
@@ -646,6 +687,7 @@ async fn socket_session(state: Arc<ServerState>, mut socket: WebSocket) {
         &state,
         &mut socket,
         &mut shutdown,
+        false,
         state.owner.subscribe(tenant, request.query),
     )
     .await
@@ -656,6 +698,7 @@ async fn socket_session(state: Arc<ServerState>, mut socket: WebSocket) {
     let first_frame = json!({"type":"snapshot", "protocolVersion":PROTOCOL_VERSION,"reset":true,"result":initial});
     drop(initial);
     if !send(&mut socket, first_frame, state.options.send_timeout).await {
+        increment(&state.counters.data_send_failures);
         return;
     }
     let mut heartbeat = tokio::time::interval_at(
@@ -669,7 +712,7 @@ async fn socket_session(state: Arc<ServerState>, mut socket: WebSocket) {
             _ = shutdown.changed() => { close(&mut socket, 1001, "server shutting down", state.options.send_timeout).await; return; }
             changed = commits.changed() => {
                 if changed.is_err() { fail(&mut socket, ApiError::unavailable(), state.options.send_timeout).await; return; }
-                let Some((updated, result)) = socket_read(&state, &mut socket, &mut shutdown, state.owner.refresh(subscription)).await else { return; };
+                let Some((updated, result)) = socket_read(&state, &mut socket, &mut shutdown, true, state.owner.refresh(subscription)).await else { return; };
                 subscription = updated;
                 let head = subscription.fresh_through_commit();
                 if head == last_sent { continue; }
@@ -677,11 +720,12 @@ async fn socket_session(state: Arc<ServerState>, mut socket: WebSocket) {
                     Some(result) => json!({"type":"update","protocolVersion":PROTOCOL_VERSION,"result":result}),
                     None => json!({"type":"advance","protocolVersion":PROTOCOL_VERSION,"freshThroughCommit":head}),
                 };
-                if !send(&mut socket, message, state.options.send_timeout).await { return; }
+                if !send(&mut socket, message, state.options.send_timeout).await { increment(&state.counters.data_send_failures); return; }
                 last_sent = head;
             }
             _ = heartbeat.tick() => {
                 if last_pong.elapsed() > state.options.heartbeat_interval * 2 {
+                    increment(&state.counters.heartbeat_expired);
                     close(&mut socket, 1001, "heartbeat expired", state.options.send_timeout).await; return;
                 }
                 if !matches!(timeout(state.options.send_timeout, socket.send(Message::Ping(Vec::new().into()))).await, Ok(Ok(()))) { return; }
@@ -691,7 +735,7 @@ async fn socket_session(state: Arc<ServerState>, mut socket: WebSocket) {
                 Some(Ok(Message::Ping(payload))) => {
                     if !matches!(timeout(state.options.send_timeout, socket.send(Message::Pong(payload))).await, Ok(Ok(()))) { return; }
                 }
-                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => { increment(&state.counters.socket_peer_closed); return; },
                 _ => { fail(&mut socket, ApiError::new(StatusCode::BAD_REQUEST, "invalid_message", "one subscription is supported per connection; reconnect to change it"), state.options.send_timeout).await; return; }
             }
         }
