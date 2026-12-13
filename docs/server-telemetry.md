@@ -36,11 +36,13 @@ CPU percentage is `100 * delta(cpuMs) / delta(elapsedMs)`: 200% means two CPU co
 | `socket_transport_deadlines` | Outer setup/refresh evaluation deadline expires |
 | `socket_database_errors` | Setup/refresh returns a database error |
 | `socket_peer_closed` | Peer teardown observed inside the evaluation helper |
-| `data_send_failures` | Initial snapshot, update, or advance send fails/times out |
+| `data_send_failures` | Initial snapshot, update, or advance send fails, times out, or is abandoned for server shutdown |
 | `heartbeat_expired` | Session's heartbeat grace period expires |
 | `socket_pongs` | Pong received inside evaluation or the outer session loop |
 
 `gauges.httpActive` and `gauges.websocketsActive` are occupied admission permits, including in-progress or unauthenticated work. Counters distinguish selected overload/deadline layers; they are not a census of every socket close, HTTP error, Ping/Pong send, mutation rejection, or native queue lifetime. `socket_peer_closed` excludes peer teardown handled outside evaluation. There are no per-key labels or tenant metrics.
+
+`gauges.dataSendsActive` counts initial-snapshot and refresh sends in the size-check/TCP-write stage. It excludes evaluation, construction and synchronous serialization of the JSON value, and independent control/error sends. Shutdown is checked after encoding as well as while awaiting I/O. A drop guard decrements the gauge on completion, timeout, shutdown or task teardown. It has no tenant/query labels and performs no database writes. Like other diagnostics, it is sampled separately from counters: a zero value does not prove that a peer received a complete frame. A data send interrupted by shutdown drops its transport rather than attempting Close behind a partial frame; its normal handler exit increments `data_send_failures`. Forced teardown of the entire handler can bypass that failure counter while still releasing the gauge.
 
 ## Foreground read lifecycle
 
