@@ -314,17 +314,7 @@ impl Engine {
     /// Opening a read transaction and reading catalog pins a real native
     /// snapshot. All queries on the returned object share that snapshot.
     pub fn snapshot(&self) -> Result<Snapshot, AnalyticsError> {
-        let connection = self.connection.try_clone()?;
-        connection.execute_batch("BEGIN TRANSACTION")?;
-        let commit_id = connection.query_row(
-            "SELECT commit_id FROM catalog WHERE singleton = true",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(Snapshot {
-            connection,
-            commit_id,
-        })
+        Snapshot::open(self.connection.try_clone()?)
     }
 }
 
@@ -334,6 +324,22 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn open(connection: Connection) -> Result<Self, AnalyticsError> {
+        connection.execute_batch("BEGIN TRANSACTION")?;
+        // Construct the guard before the first read so every error path rolls
+        // back the native transaction as well.
+        let mut snapshot = Self {
+            connection,
+            commit_id: 0,
+        };
+        snapshot.commit_id = snapshot.connection.query_row(
+            "SELECT commit_id FROM catalog WHERE singleton = true",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(snapshot)
+    }
+
     pub fn commit_id(&self) -> String {
         self.commit_id.to_string()
     }
