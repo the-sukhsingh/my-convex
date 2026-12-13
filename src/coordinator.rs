@@ -26,7 +26,7 @@ pub enum CoordinatorError {
     ReadDeadlineExceeded,
     #[error("analytical read cancelled")]
     ReadCancelled,
-    #[error("database queue is full")]
+    #[error("database admission capacity exhausted")]
     Busy,
     #[error("database owner is unavailable or shutting down")]
     Unavailable,
@@ -835,6 +835,7 @@ mod tests {
         owner
             .reads
             .submit(crate::query_reader::ReadCommand::Barrier {
+                tenant: tenant(),
                 entered,
                 release: wait,
             })

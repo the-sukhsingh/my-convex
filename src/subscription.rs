@@ -41,6 +41,10 @@ impl Snapshot {
 }
 
 impl Subscription {
+    pub(crate) fn tenant_id(&self) -> &str {
+        self.tenant.id()
+    }
+
     /// The last snapshot through which this subscription was checked, including
     /// commits that did not change its result.
     pub fn fresh_through_commit(&self) -> String {
