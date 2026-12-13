@@ -6,7 +6,11 @@ This document describes the Rust engine API implemented in `src/`. Its fixed HTT
 
 One process owns a persistent DuckDB database. One `Engine` receives all writes serially through mutable access. Its native database connection is private. The server retains this ownership rule behind a bounded queue instead of opening independent writer engines.
 
-The low-level Rust API assumes a trusted caller. `TenantContext` alone is not proof of authentication, and the CLI remains a local administrative tool. The network server authenticates scoped keys, creates tenant contexts, and routes every engine operation through its bounded owner queue. There is no JavaScript function runtime, general analytical compiler, or retention worker yet.
+The low-level Rust API assumes a trusted caller. `TenantContext` alone is not proof of authentication, and the CLI remains a local administrative tool. The network server authenticates scoped keys and creates tenant contexts. Writes and schema administration use the bounded owner queue. Fixed minute-series queries and subscription evaluations use a separate bounded two-worker read pool; staged history validation retains its dedicated reader. There is no JavaScript function runtime, general analytical compiler, or retention worker yet.
+
+Each read evaluation pins a native transaction and reads the logical commit catalog in that transaction. Rollup data, dependency checks, and `freshThroughCommit` therefore describe one snapshot even while ingestion commits concurrently. Subscription cursors move only after successful evaluation; retained journal entries close the gap between initial evaluation and registration. Separate requests can complete out of order and are not a dashboard snapshot group. A query submitted after awaiting a successful mutation receipt sees at least that commit; a query already in flight may describe an earlier snapshot.
+
+Both foreground queues have the configured capacity, independently: up to that many waiting mutations/admin commands and that many waiting read commands, plus executing work. Read saturation returns the existing retryable overload error without occupying mutation queue slots. The pool bounds execution concurrency rather than native memory or execution time. Shutdown closes read admission, drains accepted reads and writes, and joins all native workers before completing. An HTTP timeout does not interrupt an executing native read. Per-tenant fair scheduling and hard snapshot lifetime limits remain pending.
 
 ## Deployed event schemas
 
