@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, fork } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
 import { readdir, stat } from "node:fs/promises";
@@ -17,6 +17,65 @@ export async function binaryHash(path) {
   const hash = createHash("sha256");
   for await (const bytes of createReadStream(path)) hash.update(bytes);
   return hash.digest("hex");
+}
+
+export function launchReaders(url, keys, config, { record, fail }) {
+  const child = fork(new URL("./benchmark-readers.mjs", import.meta.url), [], {
+    windowsHide: true, execArgv: [], stdio: ["ignore", "ignore", "pipe", "ipc"],
+  });
+  // Drain but never copy child diagnostics into reports.
+  child.stderr?.resume();
+  let closing = false, closed = false, receivedResult = false, stopping, exitCode;
+  let readyResolve, readyReject, resultResolve, resultReject;
+  const readiness = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
+  const finished = new Promise((resolve, reject) => { resultResolve = resolve; resultReject = reject; });
+  // Cleanup can happen before the caller awaits these promises.
+  readiness.catch(() => {}); finished.catch(() => {});
+  const exited = new Promise(resolve => child.once("close", code => {
+    closed = true; exitCode = code;
+    const error = new BenchmarkError("reader-exit");
+    readyReject(error);
+    if (!receivedResult) { resultReject(error); if (!closing) fail(error); }
+    else if (code !== 0 && !closing) fail(error);
+    resolve();
+  }));
+  const reject = error => { readyReject(error); resultReject(error); if (!closing) fail(error); };
+  child.on("error", () => reject(new BenchmarkError("reader-start")));
+  child.on("message", message => {
+    try {
+      if (message.type === "ready") readyResolve();
+      else if (message.type === "attempt") record(message.value);
+      else if (message.type === "finished") { receivedResult = true; resultResolve(message.value); }
+      else if (message.type === "failed") reject(new BenchmarkError(message.reason));
+      else reject(new BenchmarkError("reader-protocol"));
+    } catch { reject(new BenchmarkError("reader-observation")); }
+  });
+  const send = message => new Promise((resolve, rejectSend) => {
+    if (!child.connected) { rejectSend(new BenchmarkError("reader-ipc")); return; }
+    child.send(message, error => error ? rejectSend(new BenchmarkError("reader-ipc")) : resolve());
+  });
+  send({ type: "init", url, keys: keys.map(({ tenantId, token }) => ({ tenantId, token })), config }).catch(reject);
+  const ready = deadline(readiness, 15000); ready.catch(() => {});
+  return { ready, finished, pid: child.pid,
+    start: () => send({ type: "start" }),
+    acknowledge: commit => send({ type: "ack", commit }),
+    async stop() {
+      if (!stopping) stopping = (async () => {
+        await send({ type: "stop" });
+        const result = await deadline(finished, 35000);
+        await deadline(exited, 5000);
+        if (exitCode !== 0) throw new BenchmarkError("reader-exit");
+        return result;
+      })();
+      return stopping;
+    },
+    async close() {
+      closing = true;
+      if (!closed) child.kill();
+      try { await deadline(exited, 5000); }
+      catch { if (!closed) child.kill("SIGKILL"); await deadline(exited, 5000); }
+    },
+  };
 }
 
 export function launch(binary, database, authFile, spill, config) {
