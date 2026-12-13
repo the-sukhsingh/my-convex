@@ -42,12 +42,14 @@ Implemented:
 - Round-robin foreground read scheduling by trusted tenant, FIFO within a tenant, and a per-tenant waiting cap of half the global read capacity rounded up. Query/setup/refresh share the quota; abandoned entries are reclaimed before admission/dequeue, and reader exit rejects orphaned work.
 - Explicit shared native buffer-manager memory, spill-storage, and execution-thread budgets applied before catalog initialization and reader cloning. `NativeLimits` and daemon environment variables replace implicit host-dependent defaults; see [native resource budgets](native-resource-limits.md).
 - A bounded mixed HTTP/WebSocket load driver with a hot tenant, varying query ranges, duplicates/replays, late events, client cancellations, persistent reopen, and an independent commit-prefix result oracle. It records per-tenant/overall latency and outcomes, acknowledgment-to-subscription visibility, binary/driver hashes, and sampled file/client metrics. See the [benchmark guide](mixed-workload-benchmark.md).
+- Aggregate read/write attempt pacing without catch-up bursts, process CPU measurements separate from client event-loop utilization, and operator-only native CPU/resident/private samples with transport-cause counters. The daemon reporter defaults off; the driver collects its owned daemon's samples. See [server telemetry](server-telemetry.md).
+- Bounded deferral of established subscription refresh admission overload, preserving the cursor and a coalesced dirty flag without requiring another notification. Initial setup overload and accepted-read deadline/error behavior are unchanged. No reserved read priority or persistent replay cursor was added.
 
 ## Validation
 
 Validated on Windows x86_64 with Rust 1.89.0 and the MSVC target:
 
-- `cargo test --locked --offline -j 4`: 92 tests passed (43 library tests, 20 core integration/harness tests, 9 schema integration/harness tests, 13 live-server integration tests, 3 staging integration/harness tests, 1 parallel-read integration test, 1 native-error recovery test, and 2 native-budget daemon integration tests).
+- `cargo test --locked --offline -j 4`: 95 tests passed (46 library tests, 20 core integration/harness tests, 9 schema integration/harness tests, 13 live-server integration tests, 3 staging integration/harness tests, 1 parallel-read integration test, 1 native-error recovery test, and 2 native-budget/telemetry daemon integration tests).
 - `cargo clippy --locked --offline --all-targets -j 4 -- -D warnings`: passed.
 - `cargo fmt --all --check`: passed.
 - The owner-queue tests cover overload rejection, cancelled queued writes, durable commit notifications, accepted-work draining, and notification closure when the owner stops.
@@ -56,6 +58,7 @@ Validated on Windows x86_64 with Rust 1.89.0 and the MSVC target:
 - Native-budget tests verify shared settings on writer/snapshot/maintenance connections, path handling with quotes/Unicode, invalid syntax/range rejection before database creation, and memory/spill exhaustion through query/setup/refresh. One reader remains pinned while the other fails and recovers repeatedly; subsequent coordinated writes, fresh exact counts, and file reopen are checked. A test-only external sort verifies tiny spill-budget rejection and larger-budget completion; this mode is not enabled in production. Actual daemon checks exercise explicit environment budgets and acknowledged-write WAL recovery after abrupt exit. These fixtures do not measure RSS ceilings, spill high-water marks, or operating-system thread counts.
 - Deliberately long native reads verify query/setup/refresh deadlines while the mutation owner is blocked, repeated future-abort cleanup and worker reuse, shutdown interruption/file reopen with receipt replay, and constructor-error unregistration. Expired/cancelled queued work never enters a snapshot; invalid budgets reject before database creation. Timing assertions are fixture bounds, not latency guarantees.
 - Native/outer HTTP deadline tests verify redacted 504 errors and recovery. WebSocket tests cover native deadline frames and repeated disconnects during initial evaluation and refresh, requiring both workers to be reclaimed before more work can start.
+- Deterministic saturation fixtures occupy both read workers and fill tenant waiting quota. A busy refresh keeps the same socket, coalesces two commits, and catches up to exact totals after readers are released with no further notification. Persistent admission overload emits overloaded after a bounded retry window. Process telemetry checks fixed-cardinality counters and Windows CPU/resident/private values; actual-daemon coverage checks invalid telemetry intervals before database creation, sampled query activity/RSS, and credential non-disclosure.
 - Eight concurrent callers compare every returned snapshot's tenant counts/exact sums to an independent commit-prefix oracle while 32 alternating-tenant batches arrive in reverse event-time order and replay their request IDs. Tenant event/request IDs deliberately collide. This is a correctness fixture, not a throughput measurement.
 - Loopback HTTP/WebSocket tests cover authentication, scoped permissions, tenant isolation, retries/conflicts, body limits, slow-body deadlines, late-event updates, handoff/reconnect, origins, socket limits/authentication deadlines, version rejection, and shutdown.
 - Credential-generation tests verify key shape, non-disclosure to stdout/stderr, refusal to overwrite existing files, and Unix file-mode assertions when running on Unix.
@@ -74,11 +77,11 @@ One initial native-budget regression run returned a Windows sharing violation wh
 
 TypeScript increment validated on Node 22.16.0, npm 11.7.0, TypeScript 5.9.3, and React 19.2.0:
 
-- `npm test`: strict package/declaration build, typechecked example, expected compile-time rejection cases, and 40 passing runtime tests, including seven workload/oracle/measurement helper tests.
+- `npm test`: strict package/declaration build, typechecked example, expected compile-time rejection cases, and 42 passing runtime tests, including nine workload/oracle/pacing/measurement helper tests.
 - SDK tests cover immutable schemas, event-specific validation, exact integer wire values, unsafe response rejection, request identity, cancellation, error redaction, reconnect/reset, visibility ordering, callback isolation, and React Strict Mode/skip/argument-change cleanup.
 - Native `deadline_exceeded` subscription errors use capped reconnect backoff and reset snapshots, retain stale rows while reconnecting, and honor `reconnect: false`.
 - `npm run test:server`: the parent integration test and eight subtests passed against the actual Rust daemon. Verified lost staged/synchronous deployment and ingestion acknowledgments, job/receipt recovery, server enforcement through raw HTTP, schema evolution/conflicts, staged failure/cancellation, live visibility, exact amounts, late events, tenant scope, and reconnect after a reset in-memory restart. Temporary processes/credentials are cleaned up; persistent/abrupt recovery is covered separately by Rust tests.
-- `npm run test:benchmark`: two actual-process integration cases passed: a mixed workload verifies intermediate snapshots, receipts, subscription convergence and persisted reopen; an invalid daemon executable verifies failed reporting and credential/process cleanup. Benchmark tooling changes no Rust engine sources or dependencies; the 92-test Rust result above is from the preceding native-budget increment.
+- `npm run test:benchmark`: two actual-process integration cases passed, covering intermediate snapshots, receipts, subscription convergence, telemetry capture, persisted reopen, and invalid-executable reporting with credential/process cleanup. The final invocation used `node --test packages/sdk/tests/mixed-benchmark.integration.mjs` after the successful package build.
 - The prior SDK package dry run included only its manifest and built ESM/declaration files, with no credentials or tests. Build output remains ignored in Git; package exports/packaging rules did not change in the schema increment.
 - Rust regression tests, Clippy, formatting, and SDK checks passed for the staging increment. The 100,001-row case is a correctness/concurrency smoke check, not a production capacity or throughput measurement.
 
@@ -108,7 +111,36 @@ Two sequential, small, closed-loop runs on 13 December 2026 used Windows x86_64,
 
 Both runs matched every captured result digest to its reported commit prefix, covered all acknowledged commits in subscription visibility, and verified full-day results after physical reopen. No unexpected HTTP/write error or HTTP `deadline_exceeded` response was observed. Both sampled a 1,532,589-byte WAL peak and no spill files during load; that is not a hard peak or an exercise of spill saturation. Credentials were removed. Raw reports/databases remain local and ignored under `benchmark-results/mixed-7AgPtq` and `benchmark-results/mixed-OKyWhD`.
 
-These are development observations, not production throughput or freshness guarantees. The pressure run's lower successful-query p95 excludes thousands of rejected/aborted requests and is not evidence of better overall latency. Its client event loop was nearly fully active; CPU usage and server RSS were not measured, so native capacity cannot be inferred. Multiple load knobs changed, the cold tenants had only two or three visibility samples, and no repeatability/confidence interval, release/Linux, open-loop, large retained-data, or fairness-SLO gate was completed. Separate/paced load generation and server resource telemetry are needed before attributing the bottleneck or tuning subscription priorities.
+These are development observations, not production throughput or freshness guarantees. The pressure run's lower successful-query p95 excludes thousands of rejected/aborted requests and is not evidence of better overall latency. Its client event loop was nearly fully active; CPU usage and server RSS were not measured in these earlier runs, so native capacity cannot be inferred. Multiple load knobs changed, the cold tenants had only two or three visibility samples, and no repeatability/confidence interval, release/Linux, open-loop, large retained-data, or fairness-SLO gate was completed. The paced diagnostic increment below adds server telemetry and investigates reconnects; separate-process generation remains pending.
+
+### Paced reconnect diagnosis
+
+Two sequential diagnostic runs on the same Windows development host used identical driver hashes and workload configuration: `--queue 2 --readers 16 --cancel-every 3 --read-rate 100`, default unpaced writes, and 250 ms telemetry samples. Both generated 4,000 unique events, 44 commits, and 52 successful deliveries. No builds or test workloads ran concurrently with these measurements. The baseline had telemetry but retained immediate disconnect on Busy refresh; the second binary included bounded refresh deferral. These are separately built debug-path binaries, not repeated release measurements or an isolated CPU-cost experiment.
+
+| Observation | Instrumented baseline | Bounded refresh deferral |
+| --- | --- | --- |
+| Subscription reconnect transitions | 95 | 0 |
+| Published overloaded retry errors | 145 | 0 |
+| Server socket sessions / setup overloads | 149 / 50 | 4 / 0 |
+| Server refresh attempts / overloads | 175 / 95 | 265 / 89 |
+| Deferred refreshes / admission-window expirations | 0 / 0 | 89 / 0 |
+| Native/transport socket deadlines, heartbeat expiry, data-send failures | All zero | All zero |
+| HTTP successes / attempts | 429 / 924 | 357 / 674 |
+| HTTP overloaded / client-aborted | 226 / 269 | 112 / 205 |
+| Successful HTTP p95 | 143.78 ms | 90.08 ms |
+| Successful write-delivery p95 | 516.63 ms | 300.17 ms |
+| Hot-tenant acknowledgment-to-subscription p95, 36 samples | 388.63 ms | 226.03 ms |
+| Ingestion interval / unique events per second | 14.91 s / 268.29 | 10.40 s / 384.72 |
+| Server sampled mean CPU, one core = 100% | 193.14% | 226.62% |
+| Server sampled resident peak | 64,700,416 bytes | 60,715,008 bytes |
+| Client mean CPU, one core = 100% | 43.99% | 41.31% |
+| Captured observations checked | 616 | 545 |
+
+The baseline's 95 refresh Busy results match its 95 reconnect transitions; adding 50 rejected reconnect setups accounts for all 145 published overloaded retry errors. The corresponding deadline, heartbeat, and data-send failure counters stayed zero. The code path and deterministic saturation fixtures establish admission overload closing established sockets as the observed reconnect mechanism. After deferral, 89 rejected refresh attempts retained the existing four sessions, and all acknowledged commits still reached tenant subscriptions. This does not identify every possible reconnect cause or establish progress under indefinitely saturated queues.
+
+Both runs passed the commit-prefix oracle, receipt checks, tenant scope/exact sums, and persistent reopen; neither observed unexpected HTTP/write errors or deadline responses. Both sampled the same 1,532,589-byte WAL peak and no spill files. Samples numbered 61 and 44 respectively; server CPU/memory cover sampled daemon lifetime including warmup/drain, while client CPU covers load/drain. Actual HTTP attempt rates were below the 100/second cap. The shorter second run generated fewer HTTP attempts; the latency/throughput differences are observations, not fixed-arrival-rate capacity improvements or confidence intervals. Cold-tenant visibility had only two or three samples each. Higher CPU percentage in the shorter run is not evidence of reduced CPU demand. Linux/release, separate-generator processes, repeated profiles, large retained data, hard cleanup bounds, and fairness SLOs remain unverified.
+
+Baseline artifacts are retained locally under `benchmark-results/mixed-Khyd9S`, binary SHA-256 `11bafd3e1f6a89c919b9bf707508503f21aa0b598c51e622a3c3a0cdaa8397ad`; deferral artifacts are under `benchmark-results/mixed-uqmADZ`, binary SHA-256 `897f92b683afe6bd7784f95f9c63e0753ef3433709a93600753d2c31e43eab96`. Each includes its report, raw server telemetry, database, full configuration, and driver hashes. Credentials were removed; artifacts remain Git-ignored.
 
 ### Previous core-only smoke measurement
 
@@ -156,7 +188,7 @@ The current staged conflict/deduplication queries need large-dataset profiling. 
 ## Next work
 
 1. Extend unclean-exit recovery testing to termination during I/O, and validate snapshot lifetime limits and large-table deduplication behavior.
-2. Extend the mixed transport driver with paced/separate load generation, server resource telemetry, release/Linux runs, repeated measurements, and larger retained datasets. Investigate subscription overload/reconnect behavior under pressure; add stronger cleanup/isolation bounds before making throughput/freshness claims.
+2. Run repeated release/Linux mixed workloads with separate-process generation and larger retained datasets. Add queue-delay and native-snapshot cleanup telemetry; stress persistent subscription admission overload and stalled clients before changing priorities or making throughput/freshness claims.
 3. Extend subscription groups, shared execution, stalled-client stress tests, and resumable replay after defining journal retention.
 4. Profile and harden staged scheduling/cancellation/cleanup, then compatible data/physical-column/index migrations and isolated application functions. Extend React validation to real browser rendering/hydration.
 5. Expand the benchmark to skewed tenants, concurrent reads, more views, and larger retained datasets before making the final engine decision.
