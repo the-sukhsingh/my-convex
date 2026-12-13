@@ -6,6 +6,7 @@ mod engine;
 mod model;
 mod query_reader;
 mod read_control;
+mod read_queue;
 mod schema_catalog;
 mod schema_definition;
 mod schema_reader;
