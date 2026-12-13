@@ -59,6 +59,16 @@ test("mixed HTTP/WebSocket benchmark verifies overlapping snapshots, receipts an
   assert.equal(report.serverTelemetry.last.reads.waiting, 0);
   assert.equal(report.serverTelemetry.last.reads.activeSnapshots, 0);
   assert(report.serverTelemetry.last.reads.snapshotCleanup.count > 0);
+  assert.equal(report.serverTelemetry.last.reads.oldestSnapshotAgeUs, null);
+  assert.equal(report.serverTelemetry.last.reads.oldestStoppingSnapshotAgeUs, null);
+  assert.equal(report.serverTelemetry.last.reads.stoppingSnapshots, 0);
+  // The final sample must retain the additive lifecycle fields, even when no stop
+  // was observed. This profile does not promise server-observed HTTP aborts.
+  for (const cause of ["cancelled", "deadline", "shutdown"]) {
+    const timing = report.serverTelemetry.last.reads.stopToRelease[cause];
+    assert(Number.isSafeInteger(timing.count) && timing.count >= 0);
+    assert.equal(timing.bucketCounts.reduce((sum, count) => sum + count, 0), timing.count);
+  }
   assert(report.readerProcess.rssSampledPeakBytes > 0);
   assert(report.readerProcess.cpuPercentOneCore >= 0);
   assert.notEqual(report.readerProcess.pid, report.serverTelemetry.last.pid);
