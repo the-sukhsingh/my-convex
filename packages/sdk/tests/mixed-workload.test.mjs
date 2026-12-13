@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createWorkload, digestRows, observation, parseOptions, verifyObservations,
-  visibilitySamples, distribution, summarize, combineMetrics, viewFor } from "../../../scripts/mixed-workload.mjs";
+  visibilitySamples, distribution, summarize, combineMetrics, viewFor, Pacer, telemetrySummary } from "../../../scripts/mixed-workload.mjs";
 
 test("mixed workload bounds reject malformed arguments and excessive retained input", () => {
   const defaults = parseOptions([]);
@@ -87,4 +87,25 @@ test("outcome rates include cancelled attempts and keep empty samples unknown", 
   const cold = { success: [], overloaded: [3], deadline_exceeded: [], cancelled: [], unexpected: [] };
   const hot = { success: Array(9).fill(1), overloaded: [], deadline_exceeded: [], cancelled: [], unexpected: [] };
   assert.equal(summarize(combineMetrics([cold, hot])).overloadFraction, .1);
+});
+
+test("aggregate pacer bounds admission and does not release catch-up bursts after stalls", () => {
+  const pacer = new Pacer(10);
+  assert.equal(pacer.delay(0), 0);
+  assert.equal(pacer.delay(0), 100);
+  assert.equal(pacer.delay(50), 50);
+  assert.equal(pacer.delay(1000), 0);
+  assert.equal(pacer.delay(1000), 100);
+  assert.equal(pacer.grants, 2);
+  assert.equal(new Pacer(0).delay(0), 0);
+  assert.throws(() => parseOptions(["--read-rate", "-1"]));
+});
+
+test("telemetry keeps server RSS distinct and reports process CPU against one core", () => {
+  const sample = (elapsedMs, cpuMs, rssBytes) => ({ elapsedMs, process: { cpuMs, rssBytes, privateBytes: null }, counters: {} });
+  const result = telemetrySummary([sample(100, 50, 1000), sample(300, 350, 2000)]);
+  assert.equal(result.cpuPercentOneCore, 150);
+  assert.equal(result.rssSampledPeakBytes, 2000);
+  assert.equal(result.privateSampledPeakBytes, null);
+  assert.equal(telemetrySummary([]).cpuPercentOneCore, null);
 });

@@ -9,7 +9,8 @@ export const eventNames = ["view", "click", "purchase", "signup"];
 export const dayMs = 86_400_000;
 const defaults = { batches: 40, batchSize: 100, tenants: 4, readers: 8, queue: 16,
   propertyBytes: 128, cancelEvery: 11, maxMs: 60000, memoryMiB: 512, tempMiB: 1024,
-  nativeThreads: 2, readTimeoutMs: 5000, release: false, artifactRoot: "benchmark-results" };
+  nativeThreads: 2, readTimeoutMs: 5000, readRate: 60, writeRate: 0, telemetryMs: 250,
+  release: false, artifactRoot: "benchmark-results" };
 const options = new Map([
   ["batches", ["batches", 10, 10000]], ["batch-size", ["batchSize", 1, 1000]],
   ["tenants", ["tenants", 2, 8]], ["readers", ["readers", 2, 64]],
@@ -17,6 +18,8 @@ const options = new Map([
   ["cancel-every", ["cancelEvery", 0, 100000]], ["max-ms", ["maxMs", 1000, 300000]],
   ["memory-mib", ["memoryMiB", 16, 8192]], ["temp-mib", ["tempMiB", 0, 8192]],
   ["native-threads", ["nativeThreads", 1, 32]], ["read-timeout-ms", ["readTimeoutMs", 1, 300000]],
+  ["read-rate", ["readRate", 0, 10000]], ["write-rate", ["writeRate", 0, 10000]],
+  ["telemetry-ms", ["telemetryMs", 250, 5000]],
 ]);
 
 export function parseOptions(args) {
@@ -40,6 +43,27 @@ export function parseOptions(args) {
   if (config.readers < config.tenants || config.batches * config.batchSize > 100000
     || config.batches < 10 * Math.ceil((config.tenants - 1) / 2)) throw new BenchmarkError("workload-bounds");
   return config;
+}
+
+export class Pacer {
+  constructor(rate) { this.interval = rate ? 1000 / rate : 0; this.next = 0; this.grants = 0; }
+  delay(now) {
+    if (this.interval && now < this.next) return this.next - now;
+    // Late calls grant one slot, never a backlog of catch-up tokens.
+    this.next = now + this.interval; this.grants++; return 0;
+  }
+}
+
+export function telemetrySummary(samples) {
+  const first = samples[0], last = samples.at(-1);
+  const present = key => samples.map(s => s.process[key]).filter(v => typeof v === "number" && Number.isFinite(v));
+  const cpuSpan = first && last && first.process.cpuMs !== null && last.process.cpuMs !== null
+    && last.elapsedMs > first.elapsedMs ? 100 * (last.process.cpuMs - first.process.cpuMs) / (last.elapsedMs - first.elapsedMs) : null;
+  const rss = present("rssBytes"), privateBytes = present("privateBytes");
+  return { scope: "first daemon sampled lifetime, including warmup/drain; not exact load boundaries",
+    samples: samples.length, rssSampledPeakBytes: rss.length ? Math.max(...rss) : null,
+    privateSampledPeakBytes: privateBytes.length ? Math.max(...privateBytes) : null,
+    cpuPercentOneCore: cpuSpan, first: first ?? null, last: last ?? null };
 }
 
 export function createWorkload(config) {
