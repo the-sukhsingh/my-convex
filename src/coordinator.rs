@@ -112,6 +112,16 @@ impl Coordinator {
         capacity: usize,
         read_timeout: std::time::Duration,
     ) -> Result<(Self, DatabaseWorker), CoordinatorError> {
+        Self::start_with_limits(path, capacity, read_timeout, crate::NativeLimits::default())
+    }
+
+    /// Configure shared native budgets before the writer or any reader starts.
+    pub fn start_with_limits(
+        path: impl AsRef<Path>,
+        capacity: usize,
+        read_timeout: std::time::Duration,
+        limits: crate::NativeLimits,
+    ) -> Result<(Self, DatabaseWorker), CoordinatorError> {
         if read_timeout < std::time::Duration::from_millis(1)
             || read_timeout > std::time::Duration::from_secs(300)
         {
@@ -125,7 +135,7 @@ impl Coordinator {
                 AnalyticsError::InvalidInput("queue capacity must be 1–1024".into()).into(),
             );
         }
-        let engine = Engine::open(path)?;
+        let engine = Engine::open_with_limits(path, &limits)?;
         let reader = SchemaReader::start(engine.schema_reader_connection()?)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -513,6 +523,102 @@ mod tests {
             ));
             assert!(!path.exists());
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_resource_failures_release_snapshots_and_preserve_coordinated_writes() {
+        for spilling in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("resource-errors.duckdb");
+            let limits = crate::NativeLimits {
+                memory_bytes: 64 * 1024 * 1024,
+                max_temp_bytes: if spilling { 1024 * 1024 } else { 0 },
+                threads: 1,
+                temp_directory: Some(directory.path().join("spill")),
+            };
+            let (owner, worker) = Coordinator::start_with_limits(
+                &path,
+                8,
+                std::time::Duration::from_secs(30),
+                limits.clone(),
+            )
+            .unwrap();
+            owner
+                .ingest(tenant(), "before".into(), vec![event()])
+                .await
+                .unwrap();
+            // Force every evaluation and recovery query onto the same worker.
+            let held = block_read(&owner).await;
+            for operation in 0..3 {
+                let (subscription, _) = owner.subscribe(tenant(), query()).await.unwrap();
+                owner.reads.resource_next(spilling);
+                let result = match operation {
+                    0 => owner.query(tenant(), query()).await.map(|_| ()),
+                    1 => owner.subscribe(tenant(), query()).await.map(|_| ()),
+                    _ => owner.refresh(subscription).await.map(|_| ()),
+                };
+                assert!(
+                    result.is_err(),
+                    "expected resource rejection: spilling={spilling}, operation={operation}"
+                );
+                let error = result.unwrap_err();
+                let CoordinatorError::Database(AnalyticsError::Storage(native)) = error else {
+                    panic!("expected a native resource failure: {error}");
+                };
+                let message = native.to_string();
+                if spilling {
+                    assert!(
+                        message.contains("max_temp_directory_size"),
+                        "expected spill allowance failure: {message}"
+                    );
+                } else {
+                    assert!(
+                        message.contains("Out of Memory"),
+                        "expected memory allowance failure: {message}"
+                    );
+                }
+                let mut recovered = event();
+                recovered.event_id = format!("after-{operation}");
+                let receipt = owner
+                    .ingest(tenant(), format!("after-{operation}"), vec![recovered])
+                    .await
+                    .unwrap();
+                let fresh = owner.query(tenant(), query()).await.unwrap();
+                assert_eq!(fresh.fresh_through_commit, receipt.commit_id);
+                assert_eq!(fresh.rows[0].count, (operation + 2).to_string());
+            }
+            held.send(()).unwrap();
+            worker.shutdown().await.unwrap();
+            // Physical reopen also proves snapshot and failed-execution handles
+            // no longer hold the file; receipts/rollups remain consistent.
+            let reopened = Engine::open_with_limits(&path, &limits).unwrap();
+            let result = reopened
+                .snapshot()
+                .unwrap()
+                .timeseries(&tenant(), &query())
+                .unwrap();
+            assert_eq!(result.rows[0].count, "4");
+            assert_eq!(result.fresh_through_commit, "4");
+        }
+    }
+
+    #[test]
+    fn invalid_native_limits_reject_before_database_creation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("must-not-exist.duckdb");
+        assert!(matches!(
+            Coordinator::start_with_limits(
+                &path,
+                8,
+                std::time::Duration::from_secs(5),
+                crate::NativeLimits {
+                    memory_bytes: 0,
+                    ..Default::default()
+                },
+            ),
+            Err(CoordinatorError::Database(AnalyticsError::InvalidInput(_)))
+        ));
+        assert!(!path.exists());
     }
 
     fn staged_request() -> SchemaDeployment {

@@ -17,6 +17,12 @@ use crate::{
 
 type Reply<T> = oneshot::Sender<Result<T, CoordinatorError>>;
 
+#[cfg(test)]
+enum TestRead {
+    Long(oneshot::Sender<String>),
+    Resource { spilling: bool },
+}
+
 pub(crate) enum ReadCommand {
     Query {
         tenant: TenantContext,
@@ -45,7 +51,7 @@ pub(crate) struct ReadHandle {
     queue: Arc<ReadQueue>,
     timeout: Duration,
     #[cfg(test)]
-    slow_next: Arc<Mutex<Option<oneshot::Sender<String>>>>,
+    slow_next: Arc<Mutex<Option<TestRead>>>,
 }
 
 struct ReadWork {
@@ -281,7 +287,24 @@ impl ReadHandle {
 
     #[cfg(test)]
     pub fn slow_next(&self, entered: oneshot::Sender<String>) {
-        assert!(self.slow_next.lock().unwrap().replace(entered).is_none());
+        assert!(
+            self.slow_next
+                .lock()
+                .unwrap()
+                .replace(TestRead::Long(entered))
+                .is_none()
+        );
+    }
+
+    #[cfg(test)]
+    pub fn resource_next(&self, spilling: bool) {
+        assert!(
+            self.slow_next
+                .lock()
+                .unwrap()
+                .replace(TestRead::Resource { spilling })
+                .is_none()
+        );
     }
 
     fn admit(&self, work: ReadWork) -> Result<(), CoordinatorError> {
@@ -354,7 +377,7 @@ fn run_read<T>(
     monitor: &ReadMonitor,
     worker: usize,
     control: &ReadControl,
-    #[cfg(test)] slow_next: &Mutex<Option<oneshot::Sender<String>>>,
+    #[cfg(test)] slow_next: &Mutex<Option<TestRead>>,
     evaluate: impl FnOnce(&Snapshot) -> Result<T, AnalyticsError>,
 ) -> Result<T, CoordinatorError> {
     if monitor.is_stopping() {
@@ -369,9 +392,16 @@ fn run_read<T>(
         #[cfg(test)]
         let hook = slow_next.lock().unwrap().take();
         #[cfg(test)]
-        if let Some(entered) = hook {
-            let _ = entered.send(snapshot.commit_id());
-            snapshot.test_long_read()?;
+        if let Some(hook) = hook {
+            match hook {
+                TestRead::Long(entered) => {
+                    let _ = entered.send(snapshot.commit_id());
+                    snapshot.test_long_read()?;
+                }
+                TestRead::Resource { spilling } => {
+                    snapshot.test_resource_read(spilling)?;
+                }
+            }
         }
         // Recheck between native startup and the actual analytical plan.
         if control.reason().is_some() {
@@ -391,7 +421,7 @@ fn execute(
     monitor: &ReadMonitor,
     worker: usize,
     work: ReadWork,
-    #[cfg(test)] slow_next: &Mutex<Option<oneshot::Sender<String>>>,
+    #[cfg(test)] slow_next: &Mutex<Option<TestRead>>,
 ) {
     let ReadWork { command, control } = work;
     match command {
