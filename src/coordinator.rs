@@ -22,6 +22,10 @@ use crate::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoordinatorError {
+    #[error("analytical read deadline exceeded")]
+    ReadDeadlineExceeded,
+    #[error("analytical read cancelled")]
+    ReadCancelled,
     #[error("database queue is full")]
     Busy,
     #[error("database owner is unavailable or shutting down")]
@@ -98,6 +102,24 @@ impl Coordinator {
         path: impl AsRef<Path>,
         capacity: usize,
     ) -> Result<(Self, DatabaseWorker), CoordinatorError> {
+        Self::start_with_read_timeout(path, capacity, std::time::Duration::from_secs(5))
+    }
+
+    /// End-to-end analytical budget, including queue wait and native snapshot
+    /// evaluation. Native interruption/cleanup is cooperative, not a hard kill.
+    pub fn start_with_read_timeout(
+        path: impl AsRef<Path>,
+        capacity: usize,
+        read_timeout: std::time::Duration,
+    ) -> Result<(Self, DatabaseWorker), CoordinatorError> {
+        if read_timeout < std::time::Duration::from_millis(1)
+            || read_timeout > std::time::Duration::from_secs(300)
+        {
+            return Err(AnalyticsError::InvalidInput(
+                "read timeout must be 1–300000 milliseconds".into(),
+            )
+            .into());
+        }
         if !(1..=1024).contains(&capacity) {
             return Err(
                 AnalyticsError::InvalidInput("queue capacity must be 1–1024".into()).into(),
@@ -115,6 +137,7 @@ impl Coordinator {
                 engine.schema_reader_connection()?,
             ],
             capacity,
+            read_timeout,
         )?;
         let (sender, receiver) = mpsc::channel(capacity);
         let (commits, observed) = watch::channel(head);
@@ -139,6 +162,13 @@ impl Coordinator {
         let mut receiver = self.commits.clone();
         drop(receiver.borrow_and_update());
         receiver
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slow_next_read(&self) -> oneshot::Receiver<String> {
+        let (entered, ready) = oneshot::channel();
+        self.reads.slow_next(entered);
+        ready
     }
 
     pub fn is_stopping(&self) -> bool {
@@ -271,7 +301,7 @@ impl Coordinator {
 impl DatabaseWorker {
     pub async fn shutdown(self) -> Result<(), CoordinatorError> {
         self.coordinator.stopping.store(true, Ordering::Release);
-        self.reads.close();
+        self.reads.stop();
         let (finished, result) = oneshot::channel();
         let sent = self
             .coordinator
@@ -468,6 +498,22 @@ async fn run_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_read_budgets_are_rejected_before_opening_the_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("not-created.duckdb");
+        for duration in [
+            std::time::Duration::ZERO,
+            std::time::Duration::from_millis(300_001),
+        ] {
+            assert!(matches!(
+                Coordinator::start_with_read_timeout(&path, 8, duration),
+                Err(CoordinatorError::Database(AnalyticsError::InvalidInput(_)))
+            ));
+            assert!(!path.exists());
+        }
+    }
 
     fn staged_request() -> SchemaDeployment {
         SchemaDeployment {
@@ -801,7 +847,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn saturated_read_pool_does_not_block_ingestion_and_shutdown_drains_reads() {
+    async fn saturated_read_pool_does_not_block_ingestion_and_shutdown_rejects_queued_reads() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("parallel.duckdb");
         let (owner, worker) = Coordinator::start(&path, 1).unwrap();
@@ -840,9 +886,10 @@ mod tests {
         ));
         first.send(()).unwrap();
         second.send(()).unwrap();
-        let accepted = result.await.unwrap().unwrap();
-        assert_eq!(accepted.fresh_through_commit, "1");
-        assert_eq!(accepted.rows[0].count, "1");
+        assert!(matches!(
+            result.await.unwrap(),
+            Err(CoordinatorError::Unavailable)
+        ));
         shutdown.await.unwrap().unwrap();
         // Completion includes releasing the pool's native connections/file lock.
         let reopened = Engine::open(&path).unwrap();
@@ -872,5 +919,157 @@ mod tests {
         assert_eq!(update.rows[0].count, "1");
         release.send(()).unwrap();
         worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_deadlines_release_query_and_subscription_snapshots_without_owner_progress() {
+        let (owner, worker) =
+            Coordinator::start_with_read_timeout(":memory:", 8, std::time::Duration::from_secs(1))
+                .unwrap();
+        owner
+            .ingest(tenant(), "write".into(), vec![event()])
+            .await
+            .unwrap();
+        // Force every evaluation onto the same remaining worker. The mutation
+        // owner is also blocked: interruption cannot depend on its scheduler.
+        let held_reader = block_read(&owner).await;
+        let held_owner = block(&owner).await;
+        for operation in 0..3 {
+            let (subscription, _) = owner.subscribe(tenant(), query()).await.unwrap();
+            let ready = owner.slow_next_read();
+            let caller = owner.clone();
+            let running = tokio::spawn(async move {
+                match operation {
+                    0 => caller.query(tenant(), query()).await.map(|_| ()),
+                    1 => caller.subscribe(tenant(), query()).await.map(|_| ()),
+                    _ => caller.refresh(subscription).await.map(|_| ()),
+                }
+            });
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                "1"
+            );
+            let error = tokio::time::timeout(std::time::Duration::from_secs(5), running)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(error, Err(CoordinatorError::ReadDeadlineExceeded)));
+            let fresh = owner.query(tenant(), query()).await.unwrap();
+            assert_eq!(fresh.fresh_through_commit, "1");
+            assert_eq!(fresh.rows[0].count, "1");
+        }
+        held_owner.send(()).unwrap();
+        held_reader.send(()).unwrap();
+        assert!(
+            owner
+                .ingest(tenant(), "write".into(), vec![event()])
+                .await
+                .unwrap()
+                .replayed
+        );
+        worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_an_awaiting_read_interrupts_native_work_before_its_deadline() {
+        let (owner, worker) =
+            Coordinator::start_with_read_timeout(":memory:", 8, std::time::Duration::from_secs(30))
+                .unwrap();
+        let held_reader = block_read(&owner).await;
+        for index in 0..3 {
+            let ready = owner.slow_next_read();
+            let caller = owner.clone();
+            let running = tokio::spawn(async move { caller.query(tenant(), query()).await });
+            ready.await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let writer = owner.clone();
+            let mutation = tokio::spawn(async move {
+                writer
+                    .ingest(tenant(), format!("during-abort-{index}"), vec![event()])
+                    .await
+            });
+            running.abort();
+            assert!(running.await.unwrap_err().is_cancelled());
+            let receipt = mutation.await.unwrap().unwrap();
+            // The other reader is pinned. Completion requires the interrupted
+            // worker to clean up and serve another request within this fixture.
+            let fresh = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                owner.query(tenant(), query()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(fresh.rows[0].count, "1");
+            assert_eq!(fresh.fresh_through_commit, receipt.commit_id);
+        }
+        held_reader.send(()).unwrap();
+        worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn analytical_deadline_includes_time_waiting_in_the_read_queue() {
+        let (owner, worker) = Coordinator::start_with_read_timeout(
+            ":memory:",
+            1,
+            std::time::Duration::from_millis(50),
+        )
+        .unwrap();
+        let first = block_read(&owner).await;
+        let second = block_read(&owner).await;
+        let (reply, result) = oneshot::channel();
+        owner
+            .reads
+            .submit(crate::query_reader::ReadCommand::Query {
+                tenant: tenant(),
+                query: query(),
+                reply,
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        first.send(()).unwrap();
+        second.send(()).unwrap();
+        assert!(matches!(
+            result.await.unwrap(),
+            Err(CoordinatorError::ReadDeadlineExceeded)
+        ));
+        worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_interrupts_an_analytical_snapshot_and_releases_the_database_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cancel-read.duckdb");
+        let (owner, worker) =
+            Coordinator::start_with_read_timeout(&path, 8, std::time::Duration::from_secs(30))
+                .unwrap();
+        let receipt = owner
+            .ingest(tenant(), "before".into(), vec![event()])
+            .await
+            .unwrap();
+        let ready = owner.slow_next_read();
+        let caller = owner.clone();
+        let running = tokio::spawn(async move { caller.query(tenant(), query()).await });
+        ready.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            running.await.unwrap(),
+            Err(CoordinatorError::Unavailable)
+        ));
+        let mut reopened = Engine::open(&path).unwrap();
+        assert_eq!(reopened.snapshot().unwrap().commit_id(), receipt.commit_id);
+        assert!(
+            reopened
+                .ingest(&tenant(), "before", &[event()])
+                .unwrap()
+                .replayed
+        );
     }
 }

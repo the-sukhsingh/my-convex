@@ -1,5 +1,5 @@
 //! Authenticated transport for the fixed analytical API. This does not execute
-//! application JavaScript, expose SQL, or promise parallel analytical execution.
+//! application JavaScript or expose SQL supplied by clients.
 use std::{sync::Arc, time::Duration};
 
 use axum::{
@@ -201,6 +201,16 @@ impl From<AuthFailure> for ApiError {
 impl From<CoordinatorError> for ApiError {
     fn from(error: CoordinatorError) -> Self {
         match error {
+            CoordinatorError::ReadDeadlineExceeded => Self::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "deadline_exceeded",
+                "analytical read deadline exceeded",
+            ),
+            CoordinatorError::ReadCancelled => Self::new(
+                StatusCode::REQUEST_TIMEOUT,
+                "read_cancelled",
+                "analytical read cancelled",
+            ),
             CoordinatorError::Busy => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "overloaded",
@@ -533,6 +543,58 @@ async fn fail(socket: &mut WebSocket, error: ApiError, deadline: Duration) {
     close(socket, code, "subscription ended", deadline).await;
 }
 
+/// Continue observing socket teardown while a native evaluation is in flight.
+/// Leaving this function drops the evaluation future and its cancellation guard.
+async fn socket_read<T>(
+    state: &ServerState,
+    socket: &mut WebSocket,
+    shutdown: &mut watch::Receiver<bool>,
+    read: impl std::future::Future<Output = Result<T, CoordinatorError>>,
+) -> Option<T> {
+    let mut read = Box::pin(timeout(state.options.http_timeout, read));
+    loop {
+        if *shutdown.borrow() {
+            drop(read);
+            close(
+                socket,
+                1001,
+                "server shutting down",
+                state.options.send_timeout,
+            )
+            .await;
+            return None;
+        }
+        tokio::select! {
+            _ = shutdown.changed() => {
+                drop(read);
+                close(socket, 1001, "server shutting down", state.options.send_timeout).await;
+                return None;
+            }
+            result = &mut read => {
+                drop(read);
+                match result {
+                    Ok(Ok(result)) => return Some(result),
+                    Ok(Err(error)) => fail(socket, error.into(), state.options.send_timeout).await,
+                    Err(_) => fail(socket, ApiError::new(StatusCode::GATEWAY_TIMEOUT, "deadline_exceeded", "subscription evaluation timed out"), state.options.send_timeout).await,
+                }
+                return None;
+            }
+            incoming = socket.recv() => match incoming {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return None,
+                Some(Ok(Message::Ping(payload))) => {
+                    if !matches!(timeout(state.options.send_timeout, socket.send(Message::Pong(payload))).await, Ok(Ok(()))) { return None; }
+                }
+                Some(Ok(Message::Pong(_))) => {},
+                _ => {
+                    drop(read);
+                    fail(socket, ApiError::new(StatusCode::BAD_REQUEST, "invalid_message", "one subscription is supported per connection; reconnect to change it"), state.options.send_timeout).await;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 async fn socket_session(state: Arc<ServerState>, mut socket: WebSocket) {
     let mut shutdown = state.shutdown.subscribe();
     let already_shutting_down = *shutdown.borrow();
@@ -580,30 +642,15 @@ async fn socket_session(state: Arc<ServerState>, mut socket: WebSocket) {
     // Watch before initial evaluation. Mark notification versions BEFORE a
     // refresh, never afterwards: a commit during evaluation must stay unseen.
     let mut commits = state.owner.notifications();
-    let (mut subscription, initial) = match timeout(
-        state.options.http_timeout,
+    let Some((mut subscription, initial)) = socket_read(
+        &state,
+        &mut socket,
+        &mut shutdown,
         state.owner.subscribe(tenant, request.query),
     )
     .await
-    {
-        Ok(Ok(result)) => result,
-        Ok(Err(error)) => {
-            fail(&mut socket, error.into(), state.options.send_timeout).await;
-            return;
-        }
-        Err(_) => {
-            fail(
-                &mut socket,
-                ApiError::new(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "deadline_exceeded",
-                    "subscription evaluation timed out",
-                ),
-                state.options.send_timeout,
-            )
-            .await;
-            return;
-        }
+    else {
+        return;
     };
     let mut last_sent = initial.fresh_through_commit.clone();
     let first_frame = json!({"type":"snapshot", "protocolVersion":PROTOCOL_VERSION,"reset":true,"result":initial});
@@ -622,11 +669,7 @@ async fn socket_session(state: Arc<ServerState>, mut socket: WebSocket) {
             _ = shutdown.changed() => { close(&mut socket, 1001, "server shutting down", state.options.send_timeout).await; return; }
             changed = commits.changed() => {
                 if changed.is_err() { fail(&mut socket, ApiError::unavailable(), state.options.send_timeout).await; return; }
-                let (updated, result) = match timeout(state.options.http_timeout, state.owner.refresh(subscription)).await {
-                    Ok(Ok(result)) => result,
-                    Ok(Err(error)) => { fail(&mut socket, error.into(), state.options.send_timeout).await; return; }
-                    Err(_) => { fail(&mut socket, ApiError::new(StatusCode::GATEWAY_TIMEOUT, "deadline_exceeded", "subscription evaluation timed out"), state.options.send_timeout).await; return; }
-                };
+                let Some((updated, result)) = socket_read(&state, &mut socket, &mut shutdown, state.owner.refresh(subscription)).await else { return; };
                 subscription = updated;
                 let head = subscription.fresh_through_commit();
                 if head == last_sent { continue; }
@@ -652,5 +695,210 @@ async fn socket_session(state: Arc<ServerState>, mut socket: WebSocket) {
                 _ => { fail(&mut socket, ApiError::new(StatusCode::BAD_REQUEST, "invalid_message", "one subscription is supported per connection; reconnect to change it"), state.options.send_timeout).await; return; }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::sync::oneshot;
+
+    const KEY: &str = "synthetic-read-cancellation-test-key-0000";
+
+    struct Fixture {
+        owner: Coordinator,
+        worker: crate::DatabaseWorker,
+        server: AnalyticsServer,
+        stop: oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<std::io::Result<()>>,
+        client: reqwest::Client,
+        address: std::net::SocketAddr,
+    }
+
+    impl Fixture {
+        async fn start(read_timeout: Duration, http_timeout: Duration) -> Self {
+            let (owner, worker) =
+                Coordinator::start_with_read_timeout(":memory:", 8, read_timeout).unwrap();
+            let auth = AuthConfig::from_json(
+                json!({"keys":[{"token":KEY,"tenantId":"one","permissions":["read"]}]})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+            let server = AnalyticsServer::with_options(
+                owner.clone(),
+                auth,
+                ServerOptions {
+                    http_timeout,
+                    ..ServerOptions::default()
+                },
+            )
+            .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let router = server.router();
+            let (stop, stopped) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(async {
+                        let _ = stopped.await;
+                    })
+                    .await
+            });
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            Self {
+                owner,
+                worker,
+                server,
+                stop,
+                task,
+                client,
+                address,
+            }
+        }
+
+        fn query(&self) -> reqwest::RequestBuilder {
+            self.client
+                .post(format!("http://{}/v1/query", self.address))
+                .bearer_auth(KEY)
+                .json(&json!({"fromMs":0,"toMs":60000}))
+        }
+
+        async fn socket(
+            &self,
+        ) -> tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        > {
+            let (mut socket, _) =
+                tokio_tungstenite::connect_async(format!("ws://{}/v1/subscribe", self.address))
+                    .await
+                    .unwrap();
+            socket.send(tokio_tungstenite::tungstenite::Message::Text(json!({"type":"subscribe","protocolVersion":1,"token":KEY,"query":{"fromMs":0,"toMs":60000}}).to_string().into())).await.unwrap();
+            socket
+        }
+
+        async fn finish(self) {
+            self.server.shutdown();
+            self.stop.send(()).unwrap();
+            timeout(Duration::from_secs(5), self.task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            self.worker.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_and_http_deadlines_return_redacted_errors_and_reads_recover() {
+        for native_first in [true, false] {
+            let fixture = Fixture::start(
+                Duration::from_secs(if native_first { 1 } else { 30 }),
+                if native_first {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_millis(500)
+                },
+            )
+            .await;
+            let ready = fixture.owner.slow_next_read();
+            let request = fixture.query();
+            let running = tokio::spawn(async move { request.send().await.unwrap() });
+            timeout(Duration::from_secs(5), ready)
+                .await
+                .unwrap()
+                .unwrap();
+            let response = running.await.unwrap();
+            assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+            let wire: Value = response.json().await.unwrap();
+            assert_eq!(wire["error"]["code"], "deadline_exceeded");
+            if native_first {
+                assert_eq!(
+                    wire["error"]["message"],
+                    "analytical read deadline exceeded"
+                );
+            }
+            assert!(!wire.to_string().contains("sin("));
+            assert_eq!(
+                fixture.query().send().await.unwrap().status(),
+                StatusCode::OK
+            );
+            if native_first {
+                let ready = fixture.owner.slow_next_read();
+                let mut socket = fixture.socket().await;
+                timeout(Duration::from_secs(5), ready)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let message = timeout(Duration::from_secs(5), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let wire: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                assert_eq!(wire["type"], "error");
+                assert_eq!(wire["error"]["code"], "deadline_exceeded");
+                socket.close(None).await.ok();
+            }
+            fixture.finish().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn websocket_disconnect_interrupts_initial_and_refresh_evaluations() {
+        let fixture = Fixture::start(Duration::from_secs(30), Duration::from_secs(10)).await;
+        // If closing a socket leaves its native work running, both workers fill
+        // and the third iteration cannot enter its snapshot within this fixture.
+        for (index, refreshing) in [false, true, false, true].into_iter().enumerate() {
+            let (mut socket, ready) = if refreshing {
+                let mut socket = fixture.socket().await;
+                let message = timeout(Duration::from_secs(5), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(message.to_text().unwrap()).unwrap()["type"],
+                    "snapshot"
+                );
+                let ready = fixture.owner.slow_next_read();
+                fixture
+                    .owner
+                    .ingest(
+                        TenantContext::new("one").unwrap(),
+                        format!("request-{index}"),
+                        vec![Event {
+                            event_id: format!("event-{index}"),
+                            subject_id: "subject".into(),
+                            event: "visit".into(),
+                            event_time_ms: 0,
+                            amount_micros: None,
+                            properties: Default::default(),
+                        }],
+                    )
+                    .await
+                    .unwrap();
+                (socket, ready)
+            } else {
+                let ready = fixture.owner.slow_next_read();
+                (fixture.socket().await, ready)
+            };
+            timeout(Duration::from_secs(5), ready)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            socket.close(None).await.unwrap();
+        }
+        assert_eq!(
+            fixture.query().send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        fixture.finish().await;
     }
 }
