@@ -166,6 +166,8 @@ Client reconnect must open a new socket and resubmit the query and credential. V
 
 The server sends Ping frames every 20 seconds by default. Browsers answer these automatically. A client that does not respond is disconnected. Sends have a five-second deadline and bounded buffers; a slow or disconnected client resynchronizes with a fresh snapshot. Outgoing JSON is capped at 4 MiB; oversized results produce `result_too_large` and Close 1009. Shutdown sends Close 1001; policy errors normally close with 1008, server errors with 1011.
 
+Pong frames received during subscription evaluation update the same heartbeat timestamp used between evaluations. Read pressure therefore cannot discard a received heartbeat acknowledgment. The session still expires an unresponsive peer after its existing grace policy; evaluation/send waits can delay when the outer heartbeat check runs, so this is not a hard disconnect deadline. Operator telemetry counts received Pongs separately from heartbeat expiry.
+
 ## Scheduling and current limits
 
 - After startup, one named owner thread executes writes and schema administration. Two dedicated native read workers execute fixed minute-series queries and subscription evaluations. Async network handlers never directly access a native connection.

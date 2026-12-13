@@ -29,6 +29,7 @@ counters!(
     socket_peer_closed,
     data_send_failures,
     heartbeat_expired,
+    socket_pongs,
     refresh_deferred,
     refresh_admission_timeouts
 );

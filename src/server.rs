@@ -580,6 +580,7 @@ async fn socket_read<T>(
     socket: &mut WebSocket,
     shutdown: &mut watch::Receiver<bool>,
     refreshing: bool,
+    last_pong: &mut Instant,
     read: impl std::future::Future<Output = Result<T, CoordinatorError>>,
 ) -> Result<T, SocketReadError> {
     increment(if refreshing {
@@ -634,7 +635,7 @@ async fn socket_read<T>(
                 Some(Ok(Message::Ping(payload))) => {
                     if !matches!(timeout(state.options.send_timeout, socket.send(Message::Pong(payload))).await, Ok(Ok(()))) { return Err(SocketReadError::Closed); }
                 }
-                Some(Ok(Message::Pong(_))) => {},
+                Some(Ok(Message::Pong(_))) => { *last_pong = Instant::now(); increment(&state.counters.socket_pongs); },
                 _ => {
                     drop(read);
                     fail(socket, ApiError::new(StatusCode::BAD_REQUEST, "invalid_message", "one subscription is supported per connection; reconnect to change it"), state.options.send_timeout).await;
@@ -692,11 +693,13 @@ async fn socket_session(state: Arc<ServerState>, mut socket: WebSocket) {
     // Watch before initial evaluation. Mark notification versions BEFORE a
     // refresh, never afterwards: a commit during evaluation must stay unseen.
     let mut commits = state.owner.notifications();
+    let mut last_pong = Instant::now();
     let Ok((mut subscription, initial)) = socket_read(
         &state,
         &mut socket,
         &mut shutdown,
         false,
+        &mut last_pong,
         state.owner.subscribe(tenant, request.query),
     )
     .await
@@ -715,7 +718,7 @@ async fn socket_session(state: Arc<ServerState>, mut socket: WebSocket) {
         state.options.heartbeat_interval,
     );
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut last_pong = Instant::now();
+    last_pong = Instant::now();
     let mut pending_since = None;
     let mut retry_at = Instant::now();
     loop {
@@ -733,7 +736,7 @@ async fn socket_session(state: Arc<ServerState>, mut socket: WebSocket) {
                 // Mark before evaluation, never after. Busy attempts retain the
                 // original cursor and a dirty flag even if no more writes arrive.
                 drop(commits.borrow_and_update());
-                let (updated, result) = match socket_read(&state, &mut socket, &mut shutdown, true, state.owner.refresh(subscription.clone())).await {
+                let (updated, result) = match socket_read(&state, &mut socket, &mut shutdown, true, &mut last_pong, state.owner.refresh(subscription.clone())).await {
                     Ok(result) => result,
                     Err(SocketReadError::Closed) => return,
                     Err(SocketReadError::Overloaded) => {
@@ -761,7 +764,7 @@ async fn socket_session(state: Arc<ServerState>, mut socket: WebSocket) {
                 if !matches!(timeout(state.options.send_timeout, socket.send(Message::Ping(Vec::new().into()))).await, Ok(Ok(()))) { return; }
             }
             incoming = socket.recv() => match incoming {
-                Some(Ok(Message::Pong(_))) => last_pong = Instant::now(),
+                Some(Ok(Message::Pong(_))) => { last_pong = Instant::now(); increment(&state.counters.socket_pongs); },
                 Some(Ok(Message::Ping(payload))) => {
                     if !matches!(timeout(state.options.send_timeout, socket.send(Message::Pong(payload))).await, Ok(Ok(()))) { return; }
                 }
@@ -792,6 +795,14 @@ mod read_tests {
 
     impl Fixture {
         async fn start(read_timeout: Duration, http_timeout: Duration) -> Self {
+            Self::with_heartbeat(read_timeout, http_timeout, Duration::from_secs(20)).await
+        }
+
+        async fn with_heartbeat(
+            read_timeout: Duration,
+            http_timeout: Duration,
+            heartbeat_interval: Duration,
+        ) -> Self {
             let (owner, worker) =
                 Coordinator::start_with_read_timeout(":memory:", 8, read_timeout).unwrap();
             let auth = AuthConfig::from_json(
@@ -805,6 +816,7 @@ mod read_tests {
                 auth,
                 ServerOptions {
                     http_timeout,
+                    heartbeat_interval,
                     ..ServerOptions::default()
                 },
             )
@@ -1098,6 +1110,124 @@ mod read_tests {
             result.await.unwrap().unwrap();
         }
         socket.close(None).await.ok();
+        fixture.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pong_during_queued_refresh_keeps_heartbeat_live_and_silent_peer_still_expires() {
+        use tokio_tungstenite::tungstenite::Message as Frame;
+        let fixture = Fixture::with_heartbeat(
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+            Duration::from_secs(1),
+        )
+        .await;
+        let mut socket = fixture.socket().await;
+        socket.next().await.unwrap().unwrap();
+        socket.send(Frame::Pong(Vec::new().into())).await.unwrap();
+        let first = fixture.owner.hold_test_read().await;
+        socket.send(Frame::Pong(Vec::new().into())).await.unwrap();
+        let second = fixture.owner.hold_test_read().await;
+        write(&fixture, "heartbeat-refresh").await;
+        timeout(Duration::from_secs(5), async {
+            while fixture
+                .server
+                .state
+                .counters
+                .refresh_attempts
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0
+                || fixture
+                    .server
+                    .state
+                    .counters
+                    .socket_pongs
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    < 2
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // The evaluation helper owns recv while a refresh waits for a worker.
+        // Cross the old timestamp's grace period before acknowledging a Ping.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        socket.send(Frame::Pong(Vec::new().into())).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while fixture
+                .server
+                .state
+                .counters
+                .socket_pongs
+                .load(std::sync::atomic::Ordering::Relaxed)
+                < 3
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        first.send(()).unwrap();
+        second.send(()).unwrap();
+        // A healthy session must publish its update and then another Ping,
+        // rather than closing against the obsolete pre-evaluation timestamp.
+        let mut update = false;
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match socket.next().await.unwrap().unwrap() {
+                    Frame::Text(text) => {
+                        assert_eq!(
+                            serde_json::from_str::<Value>(&text).unwrap()["type"],
+                            "update"
+                        );
+                        update = true;
+                    }
+                    Frame::Ping(payload) if update => {
+                        socket.send(Frame::Pong(payload)).await.unwrap();
+                        break;
+                    }
+                    Frame::Ping(payload) => {
+                        socket.send(Frame::Pong(payload)).await.unwrap();
+                    }
+                    other => panic!("healthy peer unexpectedly closed: {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(update);
+        timeout(Duration::from_secs(5), async {
+            while fixture
+                .server
+                .state
+                .counters
+                .socket_pongs
+                .load(std::sync::atomic::Ordering::Relaxed)
+                < 4
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            fixture.server.telemetry_snapshot()["counters"]["heartbeat_expired"],
+            0
+        );
+        // Stop receiving, so tungstenite cannot automatically answer new Pings.
+        timeout(Duration::from_secs(5), async {
+            while fixture.server.telemetry_snapshot()["counters"]["heartbeat_expired"] == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            fixture.server.telemetry_snapshot()["counters"]["socket_sessions"],
+            1
+        );
+        drop(socket);
         fixture.finish().await;
     }
 }
