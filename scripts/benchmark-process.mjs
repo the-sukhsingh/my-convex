@@ -24,23 +24,37 @@ export function launch(binary, database, authFile, spill, config) {
     ANALYTICS_QUEUE_CAPACITY: String(config.queue), ANALYTICS_READ_TIMEOUT_MS: String(config.readTimeoutMs),
     ANALYTICS_MEMORY_LIMIT_BYTES: String(config.memoryMiB * 1048576),
     ANALYTICS_MAX_TEMP_BYTES: String(config.tempMiB * 1048576),
-    ANALYTICS_NATIVE_THREADS: String(config.nativeThreads), ANALYTICS_TEMP_DIRECTORY: spill };
+    ANALYTICS_NATIVE_THREADS: String(config.nativeThreads), ANALYTICS_TEMP_DIRECTORY: spill,
+    ANALYTICS_TELEMETRY_INTERVAL_MS: String(config.telemetryMs) };
   const child = spawn(binary, [database, "127.0.0.1:0"], { env, windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
-  let closed = false, buffer = "", stopping;
+  let closed = false, buffer = "", stopping, discarded = 0;
+  const samples = [];
   const exited = new Promise(resolve => child.once("close", () => { closed = true; resolve(); }));
   const listening = new Promise((resolve, reject) => {
     child.once("error", () => reject(new BenchmarkError("daemon-start")));
     child.once("close", () => reject(new BenchmarkError("daemon-exit")));
     child.stderr?.on("data", chunk => {
       // Drain diagnostics without persisting credentials, SQL, or native errors.
-      buffer = (buffer + chunk.toString()).slice(-8192);
-      const match = /analytics server listening at (127\.0\.0\.1:\d+);/.exec(buffer);
-      if (match) resolve(`http://${match[1]}`);
+      buffer += chunk.toString();
+      const lines = buffer.split("\n"); buffer = lines.pop().slice(-16384);
+      for (const line of lines) {
+        const match = /analytics server listening at (127\.0\.0\.1:\d+);/.exec(line);
+        if (match) resolve(`http://${match[1]}`);
+        if (line.startsWith("{")) {
+          try {
+            const sample = JSON.parse(line);
+            if (sample.type === "analytics_telemetry" && sample.formatVersion === 1 && sample.pid === child.pid
+              && typeof sample.elapsedMs === "number" && sample.process && sample.counters) {
+              if (samples.length < 2000) samples.push(sample); else discarded++;
+            }
+          } catch { /* Native diagnostics are never copied into reports. */ }
+        }
+      }
     });
   });
   const ready = deadline(listening, 15000);
   // The caller owns cleanup immediately, even if readiness subsequently fails.
-  return { ready, async stop() {
+  return { ready, telemetry: () => ({ samples: [...samples], discarded }), async stop() {
     if (stopping) return stopping;
     stopping = (async () => {
       if (!closed) child.kill();

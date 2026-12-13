@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { AnalyticsClient, ApiError, defineSchema, defineEventTable, mutation, query, v } from "@analytics-db/sdk";
 import { binaryHash, launch, sampleFiles, waitFor } from "./benchmark-process.mjs";
-import { BenchmarkError, combineMetrics, createWorkload, dayMs, eventNames, observation, parseOptions,
+import { BenchmarkError, combineMetrics, createWorkload, dayMs, eventNames, observation, parseOptions, Pacer, telemetrySummary,
   summarize, verifyObservations, viewFor, visibilitySamples } from "./mixed-workload.mjs";
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -22,22 +22,25 @@ async function main() {
   const database = join(directory, "analytics.duckdb"), authFile = join(directory, "auth.json"), spill = join(directory, "spill");
   const binary = resolve(process.env.ANALYTICS_SERVER_BIN ?? join("target", config.release ? "release" : "debug",
     process.platform === "win32" ? "analytics-db-server.exe" : "analytics-db-server"));
-  const report = { formatVersion: 1, kind: "mixed-http-websocket", status: "failed", config,
+  const report = { formatVersion: 2, kind: "mixed-http-websocket", status: "failed", config,
     artifacts: directory, platform: { os: process.platform, architecture: process.arch, release: osRelease(),
       node: process.version, logicalCpus: cpus().length, cpu: cpus()[0]?.model, hostMemoryBytes: totalmem() },
     binary: { path: binary, profile: process.env.ANALYTICS_SERVER_BIN ? "external-unverified" : config.release ? "release-path" : "debug-path" },
-    serverRssBytes: null,
     limitations: ["closed-loop single-producer local workload; no production capacity or open-loop SLO claim",
       "SDK parsing and row hashing consume load-generator CPU; validation runs after load",
-      "file peaks sampled at 100ms may miss peaks; client RSS is not server RSS",
+      "file/process peaks are sampled and may miss peaks; server telemetry includes warmup/drain",
       "ack-to-subscription visibility is not event freshness; coalesced advances cover multiple commits",
       "no funnel/retention/staging workload, schema deployment, reconnect cursor replay, or cold retained-data gate",
       "persistent data retained; termination may be abrupt on Windows; reopen validation is outside timing"] };
   const clients = [], watches = [], observations = [], arrivals = [], acks = [];
   const http = [], writes = [], transitions = [], readHeads = [];
+  const readPacer = new Pacer(config.readRate), writePacer = new Pacer(config.writeRate);
   let daemon, sampler, timer, failure, phase = "setup", done = false, tasks = [], cancelScheduled = 0, latestAcknowledged = 0;
   const fail = error => { failure ??= error; };
   const check = () => { if (failure) throw failure; };
+  const pace = async pacer => {
+    for (;;) { const delay = pacer.delay(performance.now()); if (!delay || done || failure) return; await pause(Math.ceil(delay)); }
+  };
   const record = (tenant, view, result) => {
     if (observations.length >= 100000) throw new BenchmarkError("observation-budget");
     observations.push(observation(tenant, view, result));
@@ -62,13 +65,18 @@ async function main() {
     const full = { fromMs: 0, toMs: dayMs };
     for (const key of keys) {
       const client = new AnalyticsClient({ url, token: key.token, timeoutMs: 15000, onListenerError: fail });
-      clients.push(client); http.push(metric()); writes.push(metric()); transitions.push({ reconnecting: 0, error: 0, liveResults: 0 });
+      clients.push(client); http.push(metric()); writes.push(metric()); transitions.push({ reconnecting: 0, error: 0, liveResults: 0, retryErrors: {} });
       const watch = client.watchQuery(all, full, { minReconnectMs: 20, maxReconnectMs: 200, connectTimeoutMs: 15000 });
       let lastState, head = -1, lastResult;
       watch.subscribe(() => {
         try {
           const state = watch.getSnapshot();
           const index = keys.indexOf(key), counters = transitions[index];
+          if (state.status === "reconnecting") {
+            const reason = state.error instanceof ApiError && ["overloaded", "deadline_exceeded", "unavailable"].includes(state.error.code)
+              ? state.error.code : "connection";
+            counters.retryErrors[reason] = (counters.retryErrors[reason] ?? 0) + 1;
+          }
           if (state.status !== lastState && ["reconnecting", "error"].includes(state.status)) counters[state.status]++;
           lastState = state.status;
           if (state.status === "error") throw new BenchmarkError("subscription-terminal");
@@ -90,7 +98,7 @@ async function main() {
       record(keys[index].tenantId, full, baseline);
     }
     phase = "load";
-    const loopStart = performance.eventLoopUtilization(), started = performance.now();
+    const loopStart = performance.eventLoopUtilization(), cpuStart = process.cpuUsage(), started = performance.now();
     sampler = sampleFiles(database, spill);
     timer = setTimeout(() => {
       fail(new BenchmarkError("load-timeout")); done = true; clients.forEach(client => client.close());
@@ -99,6 +107,8 @@ async function main() {
       const index = reader < keys.length ? reader : 0, client = clients[index], tenant = keys[index].tenantId;
       let previous = 0;
       for (let iteration = 0; !done && !failure; iteration++) {
+        await pace(readPacer);
+        if (done || failure) break;
         const view = viewFor(reader, iteration), controller = new AbortController();
         const cancel = config.cancelEvery > 0 && (reader + iteration) % config.cancelEvery === 0;
         let abortTimer;
@@ -126,6 +136,7 @@ async function main() {
       let receipt;
       for (let attempt = 0; attempt < 100; attempt++) {
         check();
+        await pace(writePacer); check();
         const requested = performance.now();
         try {
           receipt = await clients[index].mutation(track, step.args);
@@ -154,7 +165,10 @@ async function main() {
       uniqueEvents: plan.uniqueEvents, uniqueCommits: plan.steps.length, deliveries: plan.deliveries.length,
       eventsPerIngestionSecond: plan.uniqueEvents / ((ingestionEnded - started) / 1000), cancelScheduled,
       intermediateHttpSnapshots: readHeads.filter(head => head > 0 && head < plan.steps.length).length,
-      clientEventLoopUtilization: performance.eventLoopUtilization(loopStart).utilization };
+      clientEventLoopUtilization: performance.eventLoopUtilization(loopStart).utilization,
+      clientCpuPercentOneCore: (() => { const cpu = process.cpuUsage(cpuStart);
+        return (cpu.user + cpu.system) / 10 / (performance.now() - started); })(),
+      readRateCap: config.readRate, writeRateCap: config.writeRate };
     if (!report.load.intermediateHttpSnapshots) throw new BenchmarkError("no-overlap");
     report.tenants = plan.tenants.map((tenant, index) => ({ tenant,
       insertedEvents: plan.steps.filter(step => step.tenant === tenant).reduce((sum, step) => sum + step.inserted, 0),
@@ -162,8 +176,14 @@ async function main() {
       ackToSubscriptionVisibility: visibilitySamples(acks.filter(ack => ack.tenant === tenant), arrivals) }));
     if (report.tenants.some(tenant => tenant.ackToSubscriptionVisibility.missingCommits.length)) throw new BenchmarkError("missing-visibility");
     phase = "reopen";
+    await pause(config.telemetryMs * 2); // Outside timing, allow the final counters to reach the collector.
     clients.forEach(client => client.close());
-    await daemon.stop(); daemon = launch(binary, database, authFile, spill, config);
+    await daemon.stop();
+    const telemetry = daemon.telemetry();
+    await writeFile(join(directory, "server-telemetry.json"), JSON.stringify(telemetry) + "\n", { flag: "wx" });
+    report.serverTelemetry = telemetrySummary(telemetry.samples);
+    if (telemetry.discarded || telemetry.samples.length < 2) throw new BenchmarkError("telemetry-incomplete");
+    daemon = launch(binary, database, authFile, spill, config);
     const reopenedUrl = await daemon.ready;
     for (const key of keys) {
       const client = new AnalyticsClient({ url: reopenedUrl, token: key.token }); clients.push(client);

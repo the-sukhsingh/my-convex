@@ -53,7 +53,10 @@ test("mixed HTTP/WebSocket benchmark verifies overlapping snapshots, receipts an
   assert.equal(report.tenants[0].insertedEvents, 96);
   assert.equal(report.tenants[1].insertedEvents, 24);
   assert(report.tenants.every(tenant => tenant.ackToSubscriptionVisibility.missingCommits.length === 0));
-  assert.equal(report.serverRssBytes, null);
+  assert(report.serverTelemetry.samples >= 2);
+  assert(report.serverTelemetry.last.counters.refresh_attempts > 0);
+  if (process.platform === "win32") assert(report.serverTelemetry.rssSampledPeakBytes > 0);
+  assert.equal(report.load.readRateCap, 60);
   assert.equal(report.binary.sha256.length, 64);
   assert((await readdir(report.artifacts)).includes("analytics.duckdb"));
 });
