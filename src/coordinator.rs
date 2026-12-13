@@ -181,6 +181,44 @@ impl Coordinator {
         ready
     }
 
+    #[cfg(test)]
+    pub(crate) async fn hold_test_read(&self) -> std::sync::mpsc::Sender<()> {
+        let (entered, ready) = oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        self.reads
+            .submit(crate::query_reader::ReadCommand::Barrier {
+                tenant: TenantContext::new("held-test-reader").unwrap(),
+                entered,
+                release: wait,
+            })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        release
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enqueue_test_read(
+        &self,
+        tenant: TenantContext,
+    ) -> oneshot::Receiver<Result<QueryResult, CoordinatorError>> {
+        let (reply, result) = oneshot::channel();
+        self.reads
+            .submit(crate::query_reader::ReadCommand::Query {
+                tenant,
+                query: TimeseriesQuery {
+                    from_ms: 0,
+                    to_ms: 60_000,
+                    event: None,
+                },
+                reply,
+            })
+            .unwrap();
+        result
+    }
+
     pub fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire) || self.sender.is_closed()
     }

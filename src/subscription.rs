@@ -4,6 +4,7 @@ use crate::{AnalyticsError, Engine, QueryResult, Snapshot, TenantContext, Timese
 /// commit signal. Durable cursor replay closes the initial read/handoff race.
 /// The spike deliberately retains all journal entries; truncation requires a
 /// replay floor and snapshot reset before it can be introduced safely.
+#[derive(Clone)]
 pub struct Subscription {
     tenant: TenantContext,
     query: TimeseriesQuery,

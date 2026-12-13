@@ -567,6 +567,11 @@ async fn fail(socket: &mut WebSocket, error: ApiError, deadline: Duration) {
     close(socket, code, "subscription ended", deadline).await;
 }
 
+enum SocketReadError {
+    Overloaded,
+    Closed,
+}
+
 /// Continue observing socket teardown while a native evaluation is in flight.
 /// Leaving this function drops the evaluation future and its cancellation guard.
 async fn socket_read<T>(
@@ -575,7 +580,7 @@ async fn socket_read<T>(
     shutdown: &mut watch::Receiver<bool>,
     refreshing: bool,
     read: impl std::future::Future<Output = Result<T, CoordinatorError>>,
-) -> Option<T> {
+) -> Result<T, SocketReadError> {
     increment(if refreshing {
         &state.counters.refresh_attempts
     } else {
@@ -592,24 +597,27 @@ async fn socket_read<T>(
                 state.options.send_timeout,
             )
             .await;
-            return None;
+            return Err(SocketReadError::Closed);
         }
         tokio::select! {
             _ = shutdown.changed() => {
                 drop(read);
                 close(socket, 1001, "server shutting down", state.options.send_timeout).await;
-                return None;
+                return Err(SocketReadError::Closed);
             }
             result = &mut read => {
                 drop(read);
                 match result {
-                    Ok(Ok(result)) => return Some(result),
+                    Ok(Ok(result)) => return Ok(result),
                     Ok(Err(error)) => {
                         match &error {
                             CoordinatorError::Busy => increment(if refreshing { &state.counters.refresh_overloaded } else { &state.counters.setup_overloaded }),
                             CoordinatorError::ReadDeadlineExceeded => increment(&state.counters.socket_native_deadlines),
                             CoordinatorError::Database(_) => increment(&state.counters.socket_database_errors),
                             _ => {},
+                        }
+                        if refreshing && matches!(error, CoordinatorError::Busy) {
+                            return Err(SocketReadError::Overloaded);
                         }
                         fail(socket, error.into(), state.options.send_timeout).await;
                     }
@@ -618,18 +626,18 @@ async fn socket_read<T>(
                         fail(socket, ApiError::new(StatusCode::GATEWAY_TIMEOUT, "deadline_exceeded", "subscription evaluation timed out"), state.options.send_timeout).await;
                     }
                 }
-                return None;
+                return Err(SocketReadError::Closed);
             }
             incoming = socket.recv() => match incoming {
-                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => { increment(&state.counters.socket_peer_closed); return None; },
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => { increment(&state.counters.socket_peer_closed); return Err(SocketReadError::Closed); },
                 Some(Ok(Message::Ping(payload))) => {
-                    if !matches!(timeout(state.options.send_timeout, socket.send(Message::Pong(payload))).await, Ok(Ok(()))) { return None; }
+                    if !matches!(timeout(state.options.send_timeout, socket.send(Message::Pong(payload))).await, Ok(Ok(()))) { return Err(SocketReadError::Closed); }
                 }
                 Some(Ok(Message::Pong(_))) => {},
                 _ => {
                     drop(read);
                     fail(socket, ApiError::new(StatusCode::BAD_REQUEST, "invalid_message", "one subscription is supported per connection; reconnect to change it"), state.options.send_timeout).await;
-                    return None;
+                    return Err(SocketReadError::Closed);
                 }
             }
         }
@@ -683,7 +691,7 @@ async fn socket_session(state: Arc<ServerState>, mut socket: WebSocket) {
     // Watch before initial evaluation. Mark notification versions BEFORE a
     // refresh, never afterwards: a commit during evaluation must stay unseen.
     let mut commits = state.owner.notifications();
-    let Some((mut subscription, initial)) = socket_read(
+    let Ok((mut subscription, initial)) = socket_read(
         &state,
         &mut socket,
         &mut shutdown,
@@ -707,12 +715,33 @@ async fn socket_session(state: Arc<ServerState>, mut socket: WebSocket) {
     );
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_pong = Instant::now();
+    let mut pending_since = None;
+    let mut retry_at = Instant::now();
     loop {
         tokio::select! {
             _ = shutdown.changed() => { close(&mut socket, 1001, "server shutting down", state.options.send_timeout).await; return; }
             changed = commits.changed() => {
                 if changed.is_err() { fail(&mut socket, ApiError::unavailable(), state.options.send_timeout).await; return; }
-                let Some((updated, result)) = socket_read(&state, &mut socket, &mut shutdown, true, state.owner.refresh(subscription)).await else { return; };
+                if pending_since.is_none() { pending_since = Some(Instant::now()); retry_at = Instant::now(); }
+            }
+            _ = tokio::time::sleep_until(retry_at), if pending_since.is_some() => {
+                if pending_since.unwrap().elapsed() >= state.options.http_timeout {
+                    increment(&state.counters.refresh_admission_timeouts);
+                    fail(&mut socket, CoordinatorError::Busy.into(), state.options.send_timeout).await; return;
+                }
+                // Mark before evaluation, never after. Busy attempts retain the
+                // original cursor and a dirty flag even if no more writes arrive.
+                drop(commits.borrow_and_update());
+                let (updated, result) = match socket_read(&state, &mut socket, &mut shutdown, true, state.owner.refresh(subscription.clone())).await {
+                    Ok(result) => result,
+                    Err(SocketReadError::Closed) => return,
+                    Err(SocketReadError::Overloaded) => {
+                        increment(&state.counters.refresh_deferred);
+                        retry_at = Instant::now() + Duration::from_millis(50);
+                        continue;
+                    }
+                };
+                pending_since = None;
                 subscription = updated;
                 let head = subscription.fresh_through_commit();
                 if head == last_sent { continue; }
@@ -943,6 +972,131 @@ mod read_tests {
             fixture.query().send().await.unwrap().status(),
             StatusCode::OK
         );
+        fixture.finish().await;
+    }
+
+    async fn saturate_reads(
+        fixture: &Fixture,
+    ) -> (
+        Vec<std::sync::mpsc::Sender<()>>,
+        Vec<oneshot::Receiver<Result<crate::QueryResult, CoordinatorError>>>,
+    ) {
+        let held = vec![
+            fixture.owner.hold_test_read().await,
+            fixture.owner.hold_test_read().await,
+        ];
+        let queued = (0..4)
+            .map(|_| {
+                fixture
+                    .owner
+                    .enqueue_test_read(TenantContext::new("one").unwrap())
+            })
+            .collect();
+        (held, queued)
+    }
+
+    async fn write(fixture: &Fixture, id: &str) {
+        fixture
+            .owner
+            .ingest(
+                TenantContext::new("one").unwrap(),
+                id.into(),
+                vec![Event {
+                    event_id: id.into(),
+                    subject_id: "user".into(),
+                    event: "visit".into(),
+                    event_time_ms: 1,
+                    amount_micros: Some(7),
+                    properties: Default::default(),
+                }],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn wait_for_deferral(fixture: &Fixture) {
+        timeout(Duration::from_secs(5), async {
+            while fixture
+                .server
+                .state
+                .counters
+                .refresh_deferred
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overloaded_refresh_retains_socket_cursor_and_retries_without_another_notification() {
+        let fixture = Fixture::start(Duration::from_secs(30), Duration::from_secs(5)).await;
+        let mut socket = fixture.socket().await;
+        let initial = socket.next().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(initial.to_text().unwrap()).unwrap()["result"]["freshThroughCommit"],
+            "0"
+        );
+        let (held, queued) = saturate_reads(&fixture).await;
+        write(&fixture, "first").await;
+        wait_for_deferral(&fixture).await;
+        write(&fixture, "second").await; // Coalesce while the original cursor remains dirty.
+        for release in held {
+            release.send(()).unwrap();
+        }
+        for result in queued {
+            result.await.unwrap().unwrap();
+        }
+        // There are no further writes. A consumed watch notification must not
+        // cause a missed update; retry is driven by the retained dirty flag.
+        let message = timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let wire: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        assert_eq!(wire["type"], "update");
+        assert_eq!(wire["result"]["freshThroughCommit"], "2");
+        assert_eq!(wire["result"]["rows"][0]["count"], "2");
+        assert_eq!(wire["result"]["rows"][0]["totalAmountMicros"], "14");
+        assert_eq!(
+            fixture.server.telemetry_snapshot()["counters"]["socket_sessions"],
+            1
+        );
+        socket.close(None).await.ok();
+        fixture.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persistent_refresh_admission_overload_closes_after_the_bounded_retry_window() {
+        let fixture = Fixture::start(Duration::from_secs(30), Duration::from_millis(300)).await;
+        let mut socket = fixture.socket().await;
+        socket.next().await.unwrap().unwrap();
+        let (held, queued) = saturate_reads(&fixture).await;
+        write(&fixture, "first").await;
+        wait_for_deferral(&fixture).await;
+        let message = timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let wire: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        assert_eq!(wire["type"], "error");
+        assert_eq!(wire["error"]["code"], "overloaded");
+        assert_eq!(
+            fixture.server.telemetry_snapshot()["counters"]["refresh_admission_timeouts"],
+            1
+        );
+        for release in held {
+            release.send(()).unwrap();
+        }
+        for result in queued {
+            result.await.unwrap().unwrap();
+        }
+        socket.close(None).await.ok();
         fixture.finish().await;
     }
 }
