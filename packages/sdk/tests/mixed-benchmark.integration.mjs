@@ -1,0 +1,73 @@
+// Requires the locally built daemon; kept out of the normal SDK unit suite.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { access, lstat, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+
+async function fixture(t) {
+  const directory = await mkdtemp(join(tmpdir(), "analytics-mixed-test-"));
+  t.after(async () => {
+    // This fixture owns the mkdtemp root. Verify the absolute boundary and root
+    // type before recursive removal, including on Windows.
+    const target = resolve(directory);
+    assert.equal(dirname(target), resolve(tmpdir()));
+    assert(basename(target).startsWith("analytics-mixed-test-"));
+    const info = await lstat(target);
+    assert(info.isDirectory() && !info.isSymbolicLink());
+    await rm(target, { recursive: true, force: true });
+  });
+  return directory;
+}
+
+async function run(root, env = {}) {
+  const child = spawn(process.execPath, ["scripts/benchmark-mixed.mjs", "--artifact-root", root,
+    "--batches", "10", "--batch-size", "12", "--tenants", "2", "--readers", "8",
+    "--queue", "2", "--cancel-every", "3", "--property-bytes", "32", "--max-ms", "30000"],
+  { env: { ...process.env, ...env }, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "", stderr = "";
+  child.stdout.on("data", chunk => { stdout += chunk; });
+  child.stderr.on("data", chunk => { stderr += chunk; });
+  const code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+  assert(stdout.length < 200000, "unbounded benchmark output");
+  const report = JSON.parse(stdout);
+  assert.equal(dirname(report.artifacts), root);
+  assert.deepEqual(JSON.parse(await readFile(join(report.artifacts, "report.json"), "utf8")), report);
+  await assert.rejects(access(join(report.artifacts, "auth.json")));
+  return { code, report, stderr };
+}
+
+test("mixed HTTP/WebSocket benchmark verifies overlapping snapshots, receipts and persisted reopen", { timeout: 90000 }, async t => {
+  const root = await fixture(t);
+  const { code, report } = await run(root);
+  assert.equal(code, 0, JSON.stringify(report));
+  assert.equal(report.status, "passed");
+  assert.equal(report.load.uniqueEvents, 120);
+  assert.equal(report.load.uniqueCommits, 11);
+  assert.equal(report.verification.receipts, 13);
+  assert(report.load.intermediateHttpSnapshots > 0);
+  assert(report.verification.observations > 0);
+  assert.equal(report.verification.reopened, true);
+  assert.equal(report.tenants.length, 2);
+  assert.equal(report.tenants[0].insertedEvents, 96);
+  assert.equal(report.tenants[1].insertedEvents, 24);
+  assert(report.tenants.every(tenant => tenant.ackToSubscriptionVisibility.missingCommits.length === 0));
+  assert.equal(report.serverRssBytes, null);
+  assert.equal(report.binary.sha256.length, 64);
+  assert((await readdir(report.artifacts)).includes("analytics.duckdb"));
+});
+
+test("failed daemon startup produces a failed report and removes temporary credentials", { timeout: 30000 }, async t => {
+  const root = await fixture(t);
+  // A real executable which cannot serve this protocol exercises process exit,
+  // startup failure, report redaction, and credential cleanup.
+  const { code, report } = await run(root, { ANALYTICS_SERVER_BIN: process.execPath });
+  assert.notEqual(code, 0);
+  assert.equal(report.status, "failed");
+  assert.equal(report.failurePhase, "setup");
+  assert.equal(report.failureReason, "daemon-exit");
+  assert.equal(report.summary.http.attempts, 0);
+  assert.equal(report.verification, undefined);
+  assert.equal(report.binary.profile, "external-unverified");
+});
