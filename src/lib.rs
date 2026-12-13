@@ -4,6 +4,7 @@ mod auth;
 mod coordinator;
 mod engine;
 mod model;
+mod native_limits;
 mod query_reader;
 mod read_control;
 mod read_queue;
@@ -21,6 +22,7 @@ pub use model::{
     AnalyticsError, Event, IngestReceipt, QueryResult, TenantContext, TimeseriesQuery,
     TimeseriesRow,
 };
+pub use native_limits::NativeLimits;
 pub use schema_catalog::{DeployedSchema, SchemaDeployment, SchemaReceipt, SchemaStatus};
 pub use schema_staging::{SchemaStage, StageReceipt, StageState};
 pub use subscription::Subscription;

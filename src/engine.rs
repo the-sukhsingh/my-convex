@@ -28,7 +28,25 @@ impl Engine {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AnalyticsError> {
-        let mut connection = Connection::open(path)?;
+        Self::open_with_limits(path, &crate::NativeLimits::default())
+    }
+
+    /// Apply instance-wide budgets before catalog initialization or cloning any
+    /// connections. Native memory is a buffer-manager budget, not an RSS cap.
+    pub fn open_with_limits(
+        path: impl AsRef<Path>,
+        limits: &crate::NativeLimits,
+    ) -> Result<Self, AnalyticsError> {
+        let mut connection = Connection::open_with_flags(path, limits.config()?)?;
+        // In pinned DuckDB 1.4.4, opening configuration records the swap limit
+        // but StandardBufferManager does not inherit it. SET updates the real
+        // spill manager before our catalog writes or any reader connections.
+        // Only a validated integer enters this fixed statement; paths stay in
+        // the native config API. Native WAL recovery happens inside open above.
+        connection.execute_batch(&format!(
+            "SET GLOBAL max_temp_directory_size = '{}B'",
+            limits.max_temp_bytes,
+        ))?;
         {
             let transaction = connection.transaction()?;
             transaction.execute_batch(include_str!("schema.sql"))?;
@@ -335,6 +353,34 @@ impl Snapshot {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_resource_read(&self, spilling: bool) -> Result<i64, AnalyticsError> {
+        // Fixed internal fixtures; no client SQL or runtime settings API.
+        if spilling {
+            // Pinned DuckDB's session-local testing setting forces actual spill
+            // I/O, independently of operator estimates and available memory.
+            self.connection
+                .execute_batch("SET debug_force_external = true")?;
+            // Keep ORDER BY at the top level. An order-insensitive outer SUM
+            // can let the optimizer remove the sort we are trying to exercise.
+            let mut statement = self.connection.prepare(
+                "SELECT repeat(md5(i::VARCHAR), 4) AS value FROM range(1000000) r(i) ORDER BY value",
+            )?;
+            let mut rows = statement.query([])?;
+            let mut length = 0;
+            while let Some(row) = rows.next()? {
+                length += row.get::<_, String>(0)?.len() as i64;
+            }
+            return Ok(length);
+        }
+        Ok(self.connection.query_row(
+            "SELECT sum(n)::BIGINT FROM (
+                SELECT i, count(*) AS n FROM range(4000000) r(i) GROUP BY i) groups",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn open(connection: Connection) -> Result<Self, AnalyticsError> {
         Self::open_registered(connection, None)
     }
@@ -453,6 +499,39 @@ fn fingerprint(payload: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_limits_are_shared_by_snapshots_and_maintenance_connections() {
+        let directory = tempfile::tempdir().unwrap();
+        let spill = directory.path().join("spill 'quoted' 雪");
+        let limits = crate::NativeLimits {
+            memory_bytes: 64 * 1024 * 1024,
+            max_temp_bytes: 512 * 1024 * 1024,
+            threads: 1,
+            temp_directory: Some(spill.clone()),
+        };
+        let engine = Engine::open_with_limits(":memory:", &limits).unwrap();
+        let snapshot = engine.snapshot().unwrap();
+        for connection in [
+            &engine.connection,
+            &snapshot.connection,
+            &engine.schema_reader_connection().unwrap(),
+        ] {
+            let settings: (String, String, u16, String) = connection.query_row(
+                "SELECT current_setting('memory_limit'), current_setting('max_temp_directory_size'),
+                        current_setting('threads'), current_setting('temp_directory')",
+                [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).unwrap();
+            assert_eq!(settings.0, "64.0 MiB");
+            assert_eq!(settings.1, "512.0 MiB");
+            assert_eq!(settings.2, 1);
+            assert_eq!(settings.3, spill.to_str().unwrap());
+        }
+        // The same fixed external sort that exceeds a tiny spill allowance can complete
+        // with bounded spill space, and does not change analytical visibility.
+        assert_eq!(snapshot.test_resource_read(true).unwrap(), 128_000_000);
+        assert_eq!(snapshot.commit_id(), "0");
+    }
 
     #[test]
     fn snapshot_opening_errors_unregister_before_connection_cleanup() {
