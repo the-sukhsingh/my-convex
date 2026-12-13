@@ -9,13 +9,14 @@ use analytics_db::{Engine, NativeLimits, TenantContext, TimeseriesQuery};
 use serde_json::{Value, json};
 
 const TOKEN: &str = "synthetic-native-budget-fixture-token-0000";
-const ENV: [&str; 6] = [
+const ENV: [&str; 7] = [
     "ANALYTICS_MEMORY_LIMIT_BYTES",
     "ANALYTICS_MAX_TEMP_BYTES",
     "ANALYTICS_NATIVE_THREADS",
     "ANALYTICS_TEMP_DIRECTORY",
     "ANALYTICS_READ_TIMEOUT_MS",
     "ANALYTICS_QUEUE_CAPACITY",
+    "ANALYTICS_TELEMETRY_INTERVAL_MS",
 ];
 
 fn auth(path: &Path) {
@@ -62,6 +63,7 @@ fn invalid_daemon_resource_configuration_never_creates_a_database() {
         (ENV[2], "257"),
         (ENV[2], "65536"),
         (ENV[3], ""),
+        (ENV[6], "99"),
     ] {
         let output = command(&path, &credentials)
             .arg("127.0.0.1:0")
@@ -92,6 +94,7 @@ async fn daemon_accepts_explicit_budgets_and_recovers_acknowledged_writes_after_
             .env(ENV[1], "0")
             .env(ENV[2], "1")
             .env(ENV[3], &spill)
+            .env(ENV[6], "100")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -152,9 +155,28 @@ async fn daemon_accepts_explicit_budgets_and_recovers_acknowledged_writes_after_
     assert_eq!(result["freshThroughCommit"], receipt["commitId"]);
     assert_eq!(result["rows"][0]["count"], "1");
     assert_eq!(result["rows"][0]["totalAmountMicros"], "7");
+    tokio::time::sleep(Duration::from_millis(200)).await;
     // Intentionally bypass graceful shutdown to exercise acknowledged WAL recovery.
     child.0.kill().unwrap();
     child.0.wait().unwrap();
+    let mut diagnostics = String::new();
+    std::io::Read::read_to_string(&mut child.0.stderr.take().unwrap(), &mut diagnostics).unwrap();
+    assert!(!diagnostics.contains(TOKEN));
+    let samples: Vec<Value> = diagnostics
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    assert!(
+        samples
+            .iter()
+            .any(|sample| sample["counters"]["query_attempts"].as_u64().unwrap_or(0) >= 1)
+    );
+    #[cfg(windows)]
+    assert!(
+        samples
+            .iter()
+            .any(|sample| sample["process"]["rssBytes"].as_u64().unwrap_or(0) > 0)
+    );
     let mut engine = Engine::open_with_limits(
         &path,
         &NativeLimits {

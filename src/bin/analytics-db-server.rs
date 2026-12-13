@@ -25,7 +25,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         return init_auth(&args[1], &args[2]);
     }
     if args.is_empty() || args.len() > 2 {
-        return Err("usage: analytics-db-server <database> [127.0.0.1:3210]; set ANALYTICS_AUTH_FILE; optionally ANALYTICS_QUEUE_CAPACITY, ANALYTICS_READ_TIMEOUT_MS, ANALYTICS_MEMORY_LIMIT_BYTES, ANALYTICS_MAX_TEMP_BYTES, ANALYTICS_NATIVE_THREADS, ANALYTICS_TEMP_DIRECTORY".into());
+        return Err("usage: analytics-db-server <database> [127.0.0.1:3210]; set ANALYTICS_AUTH_FILE; optionally ANALYTICS_QUEUE_CAPACITY, ANALYTICS_READ_TIMEOUT_MS, ANALYTICS_MEMORY_LIMIT_BYTES, ANALYTICS_MAX_TEMP_BYTES, ANALYTICS_NATIVE_THREADS, ANALYTICS_TEMP_DIRECTORY, ANALYTICS_TELEMETRY_INTERVAL_MS".into());
     }
     let auth_path =
         std::env::var_os("ANALYTICS_AUTH_FILE").ok_or("ANALYTICS_AUTH_FILE is required")?;
@@ -46,6 +46,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Err(_) => return Err("ANALYTICS_READ_TIMEOUT_MS must be valid UTF-8".into()),
     };
     let defaults = NativeLimits::default();
+    let telemetry_ms = unsigned_env("ANALYTICS_TELEMETRY_INTERVAL_MS", 0)?;
+    if telemetry_ms != 0 && !(100..=60000).contains(&telemetry_ms) {
+        return Err("ANALYTICS_TELEMETRY_INTERVAL_MS must be 0 (disabled) or 100–60000".into());
+    }
     let limits = NativeLimits {
         memory_bytes: unsigned_env("ANALYTICS_MEMORY_LIMIT_BYTES", defaults.memory_bytes)?,
         max_temp_bytes: unsigned_env("ANALYTICS_MAX_TEMP_BYTES", defaults.max_temp_bytes)?,
@@ -65,6 +69,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let address = listener.local_addr()?;
     let (owner, worker) = Coordinator::start_with_limits(&args[0], capacity, read_timeout, limits)?;
     let server = AnalyticsServer::new(owner, auth);
+    let telemetry = (telemetry_ms != 0)
+        .then(|| Reporter::start(server.clone(), telemetry_ms))
+        .transpose()?;
     let shutdown = server.clone();
     eprintln!("analytics server listening at {address}; protocol version 1");
     let served = axum::serve(listener, server.router())
@@ -77,9 +84,52 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .await;
     server.shutdown();
     let closed = worker.shutdown().await;
+    drop(telemetry);
     served?;
     closed?;
     Ok(())
+}
+
+struct Reporter {
+    stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Reporter {
+    fn start(server: AnalyticsServer, interval_ms: u64) -> std::io::Result<Self> {
+        let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let signal = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("analytics-telemetry".into())
+            .spawn(move || {
+                loop {
+                    eprintln!("{}", server.telemetry_snapshot());
+                    let (stopped, _) = signal
+                        .1
+                        .wait_timeout_while(
+                            signal.0.lock().unwrap(),
+                            std::time::Duration::from_millis(interval_ms),
+                            |stop| !*stop,
+                        )
+                        .unwrap();
+                    if *stopped {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+impl Drop for Reporter {
+    fn drop(&mut self) {
+        *self.stop.0.lock().unwrap() = true;
+        self.stop.1.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 fn unsigned_env(name: &str, default: u64) -> Result<u64, Box<dyn Error>> {
