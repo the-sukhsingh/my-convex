@@ -10,6 +10,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::model::{encode_batch, validate_identifier};
+use crate::query_reader::{ReadHandle, ReadPool};
 use crate::{
     AnalyticsError, Engine, Event, IngestReceipt, QueryResult, SchemaDeployment, SchemaReceipt,
     SchemaStatus, Subscription, TenantContext, TimeseriesQuery,
@@ -60,20 +61,6 @@ enum Command {
         events: Vec<Event>,
         reply: Reply<IngestReceipt>,
     },
-    Query {
-        tenant: TenantContext,
-        query: TimeseriesQuery,
-        reply: Reply<QueryResult>,
-    },
-    Subscribe {
-        tenant: TenantContext,
-        query: TimeseriesQuery,
-        reply: Reply<(Subscription, QueryResult)>,
-    },
-    Refresh {
-        subscription: Subscription,
-        reply: Reply<(Subscription, Option<QueryResult>)>,
-    },
     Shutdown(oneshot::Sender<()>),
     #[cfg(test)]
     Barrier {
@@ -92,16 +79,18 @@ enum Command {
 #[derive(Clone)]
 pub struct Coordinator {
     sender: mpsc::Sender<Command>,
+    reads: ReadHandle,
     stopping: Arc<AtomicBool>,
     commits: watch::Receiver<String>,
 }
 
-/// Explicit shutdown drains accepted commands, closes DuckDB, then joins the
-/// owner thread. Database work never runs on Tokio's network executor threads.
+/// Explicit shutdown drains accepted commands and joins the owner and readers,
+/// releasing every native connection. Database work never runs on Tokio's network threads.
 #[must_use = "call shutdown to drain accepted commands and join the database owner"]
 pub struct DatabaseWorker {
     coordinator: Coordinator,
     thread: JoinHandle<()>,
+    reads: ReadPool,
 }
 
 impl Coordinator {
@@ -120,10 +109,18 @@ impl Coordinator {
             .enable_all()
             .build()?;
         let head = engine.snapshot()?.commit_id();
+        let reads = ReadPool::start(
+            vec![
+                engine.schema_reader_connection()?,
+                engine.schema_reader_connection()?,
+            ],
+            capacity,
+        )?;
         let (sender, receiver) = mpsc::channel(capacity);
         let (commits, observed) = watch::channel(head);
         let coordinator = Self {
             sender,
+            reads: reads.handle.clone(),
             stopping: Arc::new(AtomicBool::new(false)),
             commits: observed,
         };
@@ -133,6 +130,7 @@ impl Coordinator {
         let worker = DatabaseWorker {
             coordinator: coordinator.clone(),
             thread,
+            reads,
         };
         Ok((coordinator, worker))
     }
@@ -170,12 +168,10 @@ impl Coordinator {
         query: TimeseriesQuery,
     ) -> Result<QueryResult, CoordinatorError> {
         query.validate()?;
-        self.dispatch(|reply| Command::Query {
-            tenant,
-            query,
-            reply,
-        })
-        .await
+        if self.is_stopping() {
+            return Err(CoordinatorError::Unavailable);
+        }
+        self.reads.query(tenant, query).await
     }
 
     pub async fn deploy_schema(
@@ -235,23 +231,20 @@ impl Coordinator {
         query: TimeseriesQuery,
     ) -> Result<(Subscription, QueryResult), CoordinatorError> {
         query.validate()?;
-        self.dispatch(|reply| Command::Subscribe {
-            tenant,
-            query,
-            reply,
-        })
-        .await
+        if self.is_stopping() {
+            return Err(CoordinatorError::Unavailable);
+        }
+        self.reads.subscribe(tenant, query).await
     }
 
     pub async fn refresh(
         &self,
         subscription: Subscription,
     ) -> Result<(Subscription, Option<QueryResult>), CoordinatorError> {
-        self.dispatch(|reply| Command::Refresh {
-            subscription,
-            reply,
-        })
-        .await
+        if self.is_stopping() {
+            return Err(CoordinatorError::Unavailable);
+        }
+        self.reads.refresh(subscription).await
     }
 
     async fn dispatch<T: Send + 'static>(
@@ -278,6 +271,7 @@ impl Coordinator {
 impl DatabaseWorker {
     pub async fn shutdown(self) -> Result<(), CoordinatorError> {
         self.coordinator.stopping.store(true, Ordering::Release);
+        self.reads.close();
         let (finished, result) = oneshot::channel();
         let sent = self
             .coordinator
@@ -286,8 +280,15 @@ impl DatabaseWorker {
             .await
             .is_ok();
         let closed = sent && result.await.is_ok();
-        let joined = tokio::task::spawn_blocking(move || self.thread.join()).await;
-        if !closed || !matches!(joined, Ok(Ok(()))) {
+        let joined = tokio::task::spawn_blocking(move || {
+            // Join both owners even if either failed, so shutdown releases every
+            // native connection before reporting completion or failure.
+            let owner = self.thread.join();
+            let reads = self.reads.join();
+            owner.is_ok() && reads.is_ok()
+        })
+        .await;
+        if !closed || !matches!(joined, Ok(true)) {
             return Err(CoordinatorError::Unavailable);
         }
         Ok(())
@@ -430,39 +431,6 @@ async fn run_owner(
                     commits.send_replace(receipt.commit_id.clone());
                 }
                 let _ = reply.send(result);
-            }
-            Command::Query {
-                tenant,
-                query,
-                reply,
-            } => {
-                if !reply.is_closed() {
-                    let _ = reply.send(
-                        engine
-                            .snapshot()
-                            .and_then(|snapshot| snapshot.timeseries(&tenant, &query)),
-                    );
-                }
-            }
-            Command::Subscribe {
-                tenant,
-                query,
-                reply,
-            } => {
-                if !reply.is_closed() {
-                    let _ = reply.send(engine.subscribe(&tenant, query));
-                }
-            }
-            Command::Refresh {
-                mut subscription,
-                reply,
-            } => {
-                if !reply.is_closed() {
-                    let result = subscription
-                        .refresh(&engine)
-                        .map(|result| (subscription, result));
-                    let _ = reply.send(result);
-                }
             }
             Command::Shutdown(reply) => {
                 // Close admission first, but process every already accepted
@@ -745,9 +713,20 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(
-            owner.query(tenant(), query()).await,
+            owner
+                .ingest(tenant(), "rejected".into(), vec![event()])
+                .await,
             Err(CoordinatorError::Busy)
         ));
+        // Read admission is independent even when the mutation queue is full.
+        assert!(
+            owner
+                .query(tenant(), query())
+                .await
+                .unwrap()
+                .rows
+                .is_empty()
+        );
         let shutdown = tokio::spawn(worker.shutdown());
         tokio::task::yield_now().await;
         release.send(()).unwrap();
@@ -801,6 +780,97 @@ mod tests {
             .await
             .unwrap();
         assert!(!changes.has_changed().unwrap());
+        worker.shutdown().await.unwrap();
+    }
+
+    async fn block_read(owner: &Coordinator) -> std::sync::mpsc::Sender<()> {
+        let (entered, ready) = oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        owner
+            .reads
+            .submit(crate::query_reader::ReadCommand::Barrier {
+                entered,
+                release: wait,
+            })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        release
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saturated_read_pool_does_not_block_ingestion_and_shutdown_drains_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("parallel.duckdb");
+        let (owner, worker) = Coordinator::start(&path, 1).unwrap();
+        // Both independent workers hold real pinned native snapshots at commit 0.
+        let first = block_read(&owner).await;
+        let second = block_read(&owner).await;
+        let receipt = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            owner.ingest(tenant(), "while-pinned".into(), vec![event()]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(receipt.commit_id, "1");
+        let (reply, result) = oneshot::channel();
+        owner
+            .reads
+            .submit(crate::query_reader::ReadCommand::Query {
+                tenant: tenant(),
+                query: query(),
+                reply,
+            })
+            .unwrap();
+        assert!(matches!(
+            owner.query(tenant(), query()).await,
+            Err(CoordinatorError::Busy)
+        ));
+        let shutdown = tokio::spawn(worker.shutdown());
+        while !owner.is_stopping() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!shutdown.is_finished());
+        assert!(matches!(
+            owner.query(tenant(), query()).await,
+            Err(CoordinatorError::Unavailable)
+        ));
+        first.send(()).unwrap();
+        second.send(()).unwrap();
+        let accepted = result.await.unwrap().unwrap();
+        assert_eq!(accepted.fresh_through_commit, "1");
+        assert_eq!(accepted.rows[0].count, "1");
+        shutdown.await.unwrap().unwrap();
+        // Completion includes releasing the pool's native connections/file lock.
+        let reopened = Engine::open(&path).unwrap();
+        assert_eq!(reopened.snapshot().unwrap().commit_id(), "1");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocked_reader_leaves_the_other_reader_and_writer_available() {
+        let (owner, worker) = Coordinator::start(":memory:", 4).unwrap();
+        let release = block_read(&owner).await;
+        let (subscription, initial) = owner.subscribe(tenant(), query()).await.unwrap();
+        assert_eq!(initial.fresh_through_commit, "0");
+        assert!(initial.rows.is_empty());
+        let receipt = owner
+            .ingest(tenant(), "late".into(), vec![event()])
+            .await
+            .unwrap();
+        let (_, update) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            owner.refresh(subscription),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let update = update.unwrap();
+        assert_eq!(update.fresh_through_commit, receipt.commit_id);
+        assert_eq!(update.rows[0].count, "1");
+        release.send(()).unwrap();
         worker.shutdown().await.unwrap();
     }
 }
