@@ -214,7 +214,7 @@ impl From<CoordinatorError> for ApiError {
             CoordinatorError::Busy => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "overloaded",
-                "database queue is full; retry later",
+                "database admission capacity exhausted; retry later",
             ),
             CoordinatorError::Unavailable | CoordinatorError::Startup(_) => Self::unavailable(),
             CoordinatorError::Database(AnalyticsError::InvalidInput(message)) => {
