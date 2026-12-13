@@ -98,6 +98,10 @@ pub struct DatabaseWorker {
 }
 
 impl Coordinator {
+    pub(crate) fn read_telemetry(&self) -> serde_json::Value {
+        self.reads.telemetry()
+    }
+
     pub fn start(
         path: impl AsRef<Path>,
         capacity: usize,
@@ -1081,6 +1085,9 @@ mod tests {
         let held_owner = block(&owner).await;
         for operation in 0..3 {
             let (subscription, _) = owner.subscribe(tenant(), query()).await.unwrap();
+            let completed_before = owner.read_telemetry()["snapshotCleanup"]["count"]
+                .as_u64()
+                .unwrap();
             let ready = owner.slow_next_read();
             let caller = owner.clone();
             let running = tokio::spawn(async move {
@@ -1097,11 +1104,15 @@ mod tests {
                     .unwrap(),
                 "1"
             );
+            assert_eq!(owner.read_telemetry()["activeSnapshots"], 1);
             let error = tokio::time::timeout(std::time::Duration::from_secs(5), running)
                 .await
                 .unwrap()
                 .unwrap();
             assert!(matches!(error, Err(CoordinatorError::ReadDeadlineExceeded)));
+            let metrics = owner.read_telemetry();
+            assert_eq!(metrics["activeSnapshots"], 0);
+            assert_eq!(metrics["snapshotCleanup"]["count"], completed_before + 1);
             let fresh = owner.query(tenant(), query()).await.unwrap();
             assert_eq!(fresh.fresh_through_commit, "1");
             assert_eq!(fresh.rows[0].count, "1");

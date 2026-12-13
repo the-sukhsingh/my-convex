@@ -340,6 +340,8 @@ pub struct Snapshot {
     connection: Connection,
     pub(crate) commit_id: i64,
     registration: Option<crate::read_control::Registration>,
+    // Field order is significant: record completion after connection Drop.
+    read_span: Option<crate::read_metrics::SnapshotSpan>,
 }
 
 impl Snapshot {
@@ -382,19 +384,21 @@ impl Snapshot {
     }
 
     pub(crate) fn open(connection: Connection) -> Result<Self, AnalyticsError> {
-        Self::open_registered(connection, None)
+        Self::open_registered(connection, None, None)
     }
 
     pub(crate) fn open_cancellable(
         connection: Connection,
         registration: crate::read_control::Registration,
+        metrics: Option<std::sync::Arc<crate::read_metrics::ReadMetrics>>,
     ) -> Result<Self, AnalyticsError> {
-        Self::open_registered(connection, Some(registration))
+        Self::open_registered(connection, Some(registration), metrics)
     }
 
     fn open_registered(
         connection: Connection,
         registration: Option<crate::read_control::Registration>,
+        metrics: Option<std::sync::Arc<crate::read_metrics::ReadMetrics>>,
     ) -> Result<Self, AnalyticsError> {
         // Construct the guard before BEGIN/catalog reads. Even an opening error
         // must unregister interruption before the native connection disconnects.
@@ -402,6 +406,7 @@ impl Snapshot {
             connection,
             commit_id: 0,
             registration,
+            read_span: metrics.map(|metrics| metrics.start_snapshot()),
         };
         snapshot.connection.execute_batch("BEGIN TRANSACTION")?;
         snapshot.commit_id = snapshot.connection.query_row(
@@ -484,6 +489,9 @@ impl Snapshot {
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
+        if let Some(span) = self.read_span.as_mut() {
+            span.begin_cleanup();
+        }
         // The pinned native crate disconnects before clearing its interrupt
         // pointer. Serialize unregister with any watchdog tick before rollback
         // and connection destruction; never race interrupt with disconnect.
@@ -539,6 +547,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("opening-error.duckdb");
         let watchdog = Watchdog::start(1).unwrap();
+        let metrics = std::sync::Arc::new(crate::read_metrics::ReadMetrics::default());
         let old = ReadControl::new(std::time::Duration::from_secs(30));
         {
             let connection = Connection::open(&path).unwrap(); // No catalog yet.
@@ -546,8 +555,13 @@ mod tests {
                 watchdog
                     .monitor
                     .register(0, old.clone(), connection.interrupt_handle());
-            assert!(Snapshot::open_cancellable(connection, registration).is_err());
+            assert!(
+                Snapshot::open_cancellable(connection, registration, Some(metrics.clone()))
+                    .is_err()
+            );
         }
+        assert_eq!(metrics.snapshot()["activeSnapshots"], 0);
+        assert_eq!(metrics.snapshot()["snapshotCleanup"]["count"], 1);
         // Reopening releases the first connection's file lock. Re-registering
         // the slot proves the constructor error did not leave an active read.
         let engine = Engine::open(&path).unwrap();
@@ -557,8 +571,14 @@ mod tests {
             .monitor
             .register(0, control, connection.interrupt_handle());
         old.stop(StopReason::Cancelled);
-        let snapshot = Snapshot::open_cancellable(connection, registration).unwrap();
+        let snapshot =
+            Snapshot::open_cancellable(connection, registration, Some(metrics.clone())).unwrap();
+        assert_eq!(metrics.snapshot()["activeSnapshots"], 1);
         assert_eq!(snapshot.commit_id(), "0");
+        drop(snapshot);
+        assert_eq!(metrics.snapshot()["activeSnapshots"], 0);
+        assert_eq!(metrics.snapshot()["snapshotLifetime"]["count"], 2);
+        assert_eq!(metrics.snapshot()["snapshotCleanup"]["count"], 2);
     }
 
     #[test]

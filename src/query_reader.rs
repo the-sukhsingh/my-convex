@@ -1,14 +1,16 @@
 //! Bounded fixed-plan reads, separate from the mutation owner and schema reader.
+use std::sync::atomic::Ordering;
 #[cfg(test)]
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use duckdb::Connection;
 use tokio::sync::oneshot;
 
 use crate::read_control::{CancelOnDrop, ReadControl, ReadMonitor, StopReason, Watchdog};
+use crate::read_metrics::ReadMetrics;
 use crate::read_queue::FairQueue;
 use crate::{
     AnalyticsError, CoordinatorError, QueryResult, Snapshot, Subscription, TenantContext,
@@ -57,6 +59,7 @@ pub(crate) struct ReadHandle {
 struct ReadWork {
     command: ReadCommand,
     control: ReadControl,
+    queued_at: Instant,
 }
 
 struct QueueState {
@@ -67,6 +70,7 @@ struct QueueState {
 struct ReadQueue {
     state: Mutex<QueueState>,
     wake: Condvar,
+    metrics: Arc<ReadMetrics>,
 }
 
 impl ReadCommand {
@@ -107,11 +111,12 @@ impl ReadCommand {
 }
 
 impl ReadQueue {
-    fn reap(state: &mut QueueState) {
+    fn reap(&self, state: &mut QueueState) {
         for work in state
             .pending
             .extract_if(|work| work.control.reason().is_some() || work.command.is_closed())
         {
+            self.metrics.leave_queue(work.queued_at, true);
             if let Err(error) = stopped(&work.control) {
                 work.command.reject(error);
             }
@@ -121,16 +126,19 @@ impl ReadQueue {
     fn admit(&self, work: ReadWork) -> Result<(), CoordinatorError> {
         let mut state = self.state.lock().unwrap();
         if state.closed {
+            self.metrics.unavailable.fetch_add(1, Ordering::Relaxed);
             return Err(CoordinatorError::Unavailable);
         }
         // Bounded by the global queue capacity. Abandoned callers cannot hold
         // waiting capacity until a busy native worker next becomes available.
-        Self::reap(&mut state);
+        self.reap(&mut state);
         let tenant = work.command.tenant_id().to_owned();
-        state
-            .pending
-            .push(tenant, work)
-            .map_err(|_| CoordinatorError::Busy)?;
+        if state.pending.push(tenant, work).is_err() {
+            self.metrics.overloaded.fetch_add(1, Ordering::Relaxed);
+            return Err(CoordinatorError::Busy);
+        }
+        self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
+        self.metrics.waiting.fetch_add(1, Ordering::Relaxed);
         self.wake.notify_one();
         Ok(())
     }
@@ -138,8 +146,9 @@ impl ReadQueue {
     fn recv(&self) -> Option<ReadWork> {
         let mut state = self.state.lock().unwrap();
         loop {
-            Self::reap(&mut state);
+            self.reap(&mut state);
             if let Some(work) = state.pending.pop() {
+                self.metrics.leave_queue(work.queued_at, false);
                 return Some(work);
             }
             if state.closed {
@@ -153,6 +162,7 @@ impl ReadQueue {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
         for work in state.pending.extract_if(|_| true) {
+            self.metrics.leave_queue(work.queued_at, true);
             let error = stopped(&work.control)
                 .err()
                 .unwrap_or(CoordinatorError::Unavailable);
@@ -197,6 +207,7 @@ impl ReadPool {
                 closed: false,
             }),
             wake: Condvar::new(),
+            metrics: Arc::new(ReadMetrics::default()),
         });
         let mut pool = Self {
             handle: ReadHandle {
@@ -227,6 +238,7 @@ impl ReadPool {
                                 &monitor,
                                 index,
                                 work,
+                                &queue.metrics,
                                 #[cfg(test)]
                                 &slow_next,
                             );
@@ -271,6 +283,10 @@ impl Drop for ReadPool {
 }
 
 impl ReadHandle {
+    pub fn telemetry(&self) -> serde_json::Value {
+        self.queue.metrics.snapshot()
+    }
+
     #[cfg(test)]
     pub fn submit(&self, command: ReadCommand) -> Result<(), CoordinatorError> {
         // Barriers establish fixture state; they are not analytical requests.
@@ -282,6 +298,7 @@ impl ReadHandle {
         self.admit(ReadWork {
             command,
             control: ReadControl::new(timeout),
+            queued_at: Instant::now(),
         })
     }
 
@@ -357,6 +374,7 @@ impl ReadHandle {
         self.admit(ReadWork {
             command: build(reply),
             control: control.clone(),
+            queued_at: Instant::now(),
         })?;
         let _cancel = CancelOnDrop(control);
         result.await.map_err(|_| CoordinatorError::Unavailable)?
@@ -377,6 +395,7 @@ fn run_read<T>(
     monitor: &ReadMonitor,
     worker: usize,
     control: &ReadControl,
+    metrics: &Arc<ReadMetrics>,
     #[cfg(test)] slow_next: &Mutex<Option<TestRead>>,
     evaluate: impl FnOnce(&Snapshot) -> Result<T, AnalyticsError>,
 ) -> Result<T, CoordinatorError> {
@@ -388,27 +407,28 @@ fn run_read<T>(
     // Interrupt the evaluation connection, not the anchor from which it was
     // cloned. Register before BEGIN/catalog reads, including their error paths.
     let registration = monitor.register(worker, control.clone(), connection.interrupt_handle());
-    let result = Snapshot::open_cancellable(connection, registration).and_then(|snapshot| {
-        #[cfg(test)]
-        let hook = slow_next.lock().unwrap().take();
-        #[cfg(test)]
-        if let Some(hook) = hook {
-            match hook {
-                TestRead::Long(entered) => {
-                    let _ = entered.send(snapshot.commit_id());
-                    snapshot.test_long_read()?;
-                }
-                TestRead::Resource { spilling } => {
-                    snapshot.test_resource_read(spilling)?;
+    let result = Snapshot::open_cancellable(connection, registration, Some(metrics.clone()))
+        .and_then(|snapshot| {
+            #[cfg(test)]
+            let hook = slow_next.lock().unwrap().take();
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                match hook {
+                    TestRead::Long(entered) => {
+                        let _ = entered.send(snapshot.commit_id());
+                        snapshot.test_long_read()?;
+                    }
+                    TestRead::Resource { spilling } => {
+                        snapshot.test_resource_read(spilling)?;
+                    }
                 }
             }
-        }
-        // Recheck between native startup and the actual analytical plan.
-        if control.reason().is_some() {
-            return Ok(None);
-        }
-        evaluate(&snapshot).map(Some)
-    });
+            // Recheck between native startup and the actual analytical plan.
+            if control.reason().is_some() {
+                return Ok(None);
+            }
+            evaluate(&snapshot).map(Some)
+        });
     // The snapshot unregisters interruption before rollback/disconnect, avoiding
     // an interrupt racing native connection destruction. Cleanup completes on
     // every path before delivering a result or native deadline error.
@@ -421,9 +441,12 @@ fn execute(
     monitor: &ReadMonitor,
     worker: usize,
     work: ReadWork,
+    metrics: &Arc<ReadMetrics>,
     #[cfg(test)] slow_next: &Mutex<Option<TestRead>>,
 ) {
-    let ReadWork { command, control } = work;
+    let ReadWork {
+        command, control, ..
+    } = work;
     match command {
         ReadCommand::Query {
             tenant,
@@ -436,6 +459,7 @@ fn execute(
                     monitor,
                     worker,
                     &control,
+                    metrics,
                     #[cfg(test)]
                     slow_next,
                     |s| s.timeseries(&tenant, &query),
@@ -456,6 +480,7 @@ fn execute(
                     monitor,
                     worker,
                     &control,
+                    metrics,
                     #[cfg(test)]
                     slow_next,
                     |s| s.subscribe(&tenant, query),
@@ -473,6 +498,7 @@ fn execute(
                     monitor,
                     worker,
                     &control,
+                    metrics,
                     #[cfg(test)]
                     slow_next,
                     |s| subscription.refresh_at(s),
@@ -596,6 +622,7 @@ mod tests {
             let (reply, result) = oneshot::channel();
             pool.handle
                 .admit(ReadWork {
+                    queued_at: Instant::now(),
                     command: ReadCommand::Query {
                         tenant: tenant(id),
                         query: query(),
@@ -629,6 +656,10 @@ mod tests {
             Err(CoordinatorError::ReadDeadlineExceeded)
         ));
         // Still pinned: reclamation happened on admission, not worker progress.
+        let metrics = pool.handle.telemetry();
+        assert_eq!(metrics["discarded"], 2);
+        assert_eq!(metrics["waiting"], 2);
+        assert_eq!(metrics["snapshotLifetime"]["count"], 0); // Test barrier is excluded.
         let (reply, _result) = oneshot::channel();
         assert!(matches!(
             pool.handle.submit(ReadCommand::Query {
@@ -646,6 +677,11 @@ mod tests {
         }
         let handle = pool.handle.clone();
         pool.join().unwrap();
+        let metrics = handle.telemetry();
+        assert_eq!(metrics["waiting"], 0);
+        assert_eq!(metrics["activeSnapshots"], 0);
+        assert_eq!(metrics["snapshotCleanup"]["count"], 2);
+        assert_eq!(metrics["queueWait"]["count"], metrics["admitted"]);
         assert!(matches!(
             handle.query(tenant("a"), query()).await,
             Err(CoordinatorError::Unavailable)
@@ -663,11 +699,13 @@ mod tests {
                 closed: false,
             }),
             wake: Condvar::new(),
+            metrics: Arc::new(ReadMetrics::default()),
         };
         let control = || ReadControl::new(Duration::from_secs(30));
         let (reply, _query) = oneshot::channel();
         queue
             .admit(ReadWork {
+                queued_at: Instant::now(),
                 control: control(),
                 command: ReadCommand::Query {
                     tenant: tenant("a"),
@@ -679,6 +717,7 @@ mod tests {
         let (reply, _setup) = oneshot::channel();
         queue
             .admit(ReadWork {
+                queued_at: Instant::now(),
                 control: control(),
                 command: ReadCommand::Subscribe {
                     tenant: tenant("a"),
@@ -690,6 +729,7 @@ mod tests {
         let (reply, _refresh) = oneshot::channel();
         assert!(matches!(
             queue.admit(ReadWork {
+                queued_at: Instant::now(),
                 control: control(),
                 command: ReadCommand::Refresh {
                     subscription: a,
@@ -701,6 +741,7 @@ mod tests {
         let (reply, _refresh_b) = oneshot::channel();
         queue
             .admit(ReadWork {
+                queued_at: Instant::now(),
                 control: control(),
                 command: ReadCommand::Refresh {
                     subscription: b,
@@ -725,11 +766,13 @@ mod tests {
                 closed: false,
             }),
             wake: Condvar::new(),
+            metrics: Arc::new(ReadMetrics::default()),
         });
         let (reply, result) = oneshot::channel();
         let control = ReadControl::new(Duration::from_secs(30));
         queue
             .admit(ReadWork {
+                queued_at: Instant::now(),
                 control: control.clone(),
                 command: ReadCommand::Query {
                     tenant: tenant("a"),
@@ -742,6 +785,7 @@ mod tests {
         let (reply, result) = oneshot::channel();
         queue
             .admit(ReadWork {
+                queued_at: Instant::now(),
                 control,
                 command: ReadCommand::Query {
                     tenant: tenant("a"),
@@ -764,6 +808,7 @@ mod tests {
                 closed: false,
             }),
             wake: Condvar::new(),
+            metrics: Arc::new(ReadMetrics::default()),
         });
         for _ in 0..2 {
             let idle = idle.clone();
@@ -790,11 +835,13 @@ mod tests {
                 closed: false,
             }),
             wake: Condvar::new(),
+            metrics: Arc::new(ReadMetrics::default()),
         });
         let watchdog = Watchdog::start(1).unwrap();
         let (reply, result) = oneshot::channel();
         queue
             .admit(ReadWork {
+                queued_at: Instant::now(),
                 control: ReadControl::new(Duration::from_secs(30)),
                 command: ReadCommand::Query {
                     tenant: tenant("a"),
@@ -824,6 +871,7 @@ mod tests {
         let (reply, _result) = oneshot::channel();
         assert!(matches!(
             queue.admit(ReadWork {
+                queued_at: Instant::now(),
                 control: ReadControl::new(Duration::from_secs(30)),
                 command: ReadCommand::Query {
                     tenant: tenant("a"),
@@ -858,6 +906,7 @@ mod tests {
             let (reply, result) = oneshot::channel();
             pool.handle
                 .admit(ReadWork {
+                    queued_at: Instant::now(),
                     control,
                     command: ReadCommand::Query {
                         tenant: TenantContext::new("one").unwrap(),
