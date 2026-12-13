@@ -786,6 +786,7 @@ mod read_tests {
     use tokio::sync::oneshot;
 
     mod stress;
+    mod tcp;
 
     const KEY: &str = "synthetic-read-cancellation-test-key-0000";
 
@@ -809,6 +810,23 @@ mod read_tests {
             http_timeout: Duration,
             heartbeat_interval: Duration,
         ) -> Self {
+            Self::configured(
+                read_timeout,
+                ServerOptions {
+                    http_timeout,
+                    heartbeat_interval,
+                    ..ServerOptions::default()
+                },
+                None,
+            )
+            .await
+        }
+
+        async fn configured(
+            read_timeout: Duration,
+            options: ServerOptions,
+            send_buffer: Option<u32>,
+        ) -> Self {
             let (owner, worker) =
                 Coordinator::start_with_read_timeout(":memory:", 8, read_timeout).unwrap();
             let auth = AuthConfig::from_json(
@@ -817,17 +835,13 @@ mod read_tests {
                     .as_bytes(),
             )
             .unwrap();
-            let server = AnalyticsServer::with_options(
-                owner.clone(),
-                auth,
-                ServerOptions {
-                    http_timeout,
-                    heartbeat_interval,
-                    ..ServerOptions::default()
-                },
-            )
-            .unwrap();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server = AnalyticsServer::with_options(owner.clone(), auth, options).unwrap();
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            if let Some(bytes) = send_buffer {
+                socket.set_send_buffer_size(bytes).unwrap();
+            }
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let listener = socket.listen(128).unwrap();
             let address = listener.local_addr().unwrap();
             let router = server.router();
             let (stop, stopped) = oneshot::channel();
