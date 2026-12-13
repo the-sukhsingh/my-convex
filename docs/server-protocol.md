@@ -20,6 +20,8 @@ The server requires `ANALYTICS_AUTH_FILE`. It binds to `127.0.0.1:3210` unless a
 
 `ANALYTICS_READ_TIMEOUT_MS` sets the analytical read budget, from 1 to 300000 milliseconds, default 5000. It includes waiting in the read queue, native snapshot startup, and evaluation for queries, subscription setup, and each refresh. It does not change ingestion/synchronous deployment limits or the separate staged-job policy. Native interruption and cleanup are cooperative; this value is not a guaranteed response or cleanup completion time.
 
+Native defaults are now 512 MiB of buffer-manager memory, 1 GiB of spill space, and two native execution threads, shared by the writer and all readers. `ANALYTICS_MEMORY_LIMIT_BYTES`, `ANALYTICS_MAX_TEMP_BYTES`, `ANALYTICS_NATIVE_THREADS`, and `ANALYTICS_TEMP_DIRECTORY` configure them at startup; zero temporary bytes disables spilling. See [native resource budgets](native-resource-limits.md) for ranges, filesystem behavior, API options, and the distinction from process/container limits. This replaces host-dependent native defaults. Resource exhaustion retains the redacted `database_error` response; it is not classified by matching engine messages.
+
 Use TLS termination and connection/header/write timeout limits at a reverse proxy for remote deployment. Built-in limits cover request processing and upgraded WebSockets; they do not bound every raw TCP connection lifetime. Docker packaging and production deployment hardening are still pending.
 
 ## Credentials and origins
@@ -169,7 +171,7 @@ The server sends Ping frames every 20 seconds by default. Browsers answer these 
 - Default active HTTP request work is limited to 32 and upgraded WebSocket sessions to 64, including unauthenticated sessions.
 - The HTTP/body-processing deadline is 10 seconds. The independent native read budget defaults to five seconds. Dropping an analytical request future, including at the HTTP deadline, cancels that read; running writes and synchronous deployments remain allowed to commit.
 - A dedicated watchdog retries read interruption about every 10 milliseconds without depending on mutation-owner progress. Each request registers its actual evaluation connection; the writer and staging reader are never interrupted by this watchdog.
-- Analytical snapshots remain inside synchronous read commands. They unregister interruption before rollback/disconnect and clean up before success/native budget error delivery. Native memory and cleanup duration still have no hard limit; an outer transport timeout can reply while cleanup is pending.
+- Analytical snapshots remain inside synchronous read commands. They unregister interruption before rollback/disconnect and clean up before success/native error delivery. Shared buffer-manager/spill/thread budgets apply, but process RSS and cleanup duration still have no hard limit; an outer transport timeout can reply while cleanup is pending.
 - Shutdown stops admission, closes WebSocket tasks, cancels executing analytical reads, rejects queued reads, drains accepted mutation/admin commands, and joins the owner/read workers before completing. Staged jobs retain their separate interrupt-and-resume policy.
 
 The daemon handles Ctrl+C and has a Unix SIGTERM path. Linux execution remains a separate validation gate; the current development checks run on Windows.
