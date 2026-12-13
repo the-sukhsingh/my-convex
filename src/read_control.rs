@@ -1,8 +1,8 @@
 //! Request-scoped interruption. The watchdog never has a writer connection.
 use std::{
     sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -18,7 +18,13 @@ pub(crate) enum StopReason {
 
 struct Request {
     deadline: Instant,
-    reason: AtomicU8,
+    stopped: OnceLock<StopObservation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StopObservation {
+    pub reason: StopReason,
+    pub observed_at: Instant,
 }
 
 #[derive(Clone)]
@@ -28,28 +34,31 @@ impl ReadControl {
     pub fn new(timeout: Duration) -> Self {
         Self(Arc::new(Request {
             deadline: Instant::now() + timeout,
-            reason: AtomicU8::new(0),
+            stopped: OnceLock::new(),
         }))
     }
 
     pub fn stop(&self, reason: StopReason) {
         // The first observed cause wins, including cancellation racing a deadline.
-        let _ =
-            self.0
-                .reason
-                .compare_exchange(0, reason as u8, Ordering::AcqRel, Ordering::Acquire);
+        // Publish the cause and timestamp together. Later watchdog ticks and
+        // future drops must not reset either half of the first observation.
+        self.0.stopped.get_or_init(|| StopObservation {
+            reason,
+            observed_at: Instant::now(),
+        });
     }
 
     pub fn reason(&self) -> Option<StopReason> {
         if Instant::now() >= self.0.deadline {
             self.stop(StopReason::Deadline);
         }
-        match self.0.reason.load(Ordering::Acquire) {
-            1 => Some(StopReason::Cancelled),
-            2 => Some(StopReason::Deadline),
-            3 => Some(StopReason::Shutdown),
-            _ => None,
-        }
+        self.observed_stop().map(|stop| stop.reason)
+    }
+
+    // Diagnostics must not create a deadline observation merely by sampling
+    // or destroying a snapshot after its watchdog registration was removed.
+    pub fn observed_stop(&self) -> Option<StopObservation> {
+        self.0.stopped.get().copied()
     }
 }
 
@@ -184,6 +193,12 @@ pub(crate) struct Registration {
     control: ReadControl,
 }
 
+impl Registration {
+    pub fn control(&self) -> ReadControl {
+        self.control.clone()
+    }
+}
+
 impl Drop for Registration {
     fn drop(&mut self) {
         let mut active = self.slot.lock().unwrap();
@@ -212,5 +227,38 @@ mod tests {
         let dropped = ReadControl::new(Duration::from_secs(1));
         drop(CancelOnDrop(dropped.clone()));
         assert_eq!(dropped.reason(), Some(StopReason::Cancelled));
+    }
+
+    #[test]
+    fn stop_timestamps_are_coherent_and_observation_does_not_expire_work() {
+        let expired = ReadControl::new(Duration::ZERO);
+        assert_eq!(expired.observed_stop(), None);
+        assert_eq!(expired.reason(), Some(StopReason::Deadline));
+        let first = expired.observed_stop().unwrap();
+        expired.stop(StopReason::Cancelled);
+        assert_eq!(expired.observed_stop(), Some(first));
+
+        let control = ReadControl::new(Duration::from_secs(30));
+        let ready = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|index| {
+                    let control = &control;
+                    let ready = &ready;
+                    scope.spawn(move || {
+                        ready.wait();
+                        control.stop(if index % 2 == 0 {
+                            StopReason::Cancelled
+                        } else {
+                            StopReason::Shutdown
+                        });
+                        control.observed_stop().unwrap()
+                    })
+                })
+                .collect();
+            for thread in threads {
+                assert_eq!(thread.join().unwrap(), control.observed_stop().unwrap());
+            }
+        });
     }
 }

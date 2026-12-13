@@ -402,11 +402,18 @@ impl Snapshot {
     ) -> Result<Self, AnalyticsError> {
         // Construct the guard before BEGIN/catalog reads. Even an opening error
         // must unregister interruption before the native connection disconnects.
+        let read_span = metrics.map(|metrics| {
+            metrics.start_snapshot(
+                registration
+                    .as_ref()
+                    .map(crate::read_control::Registration::control),
+            )
+        });
         let mut snapshot = Self {
             connection,
             commit_id: 0,
             registration,
-            read_span: metrics.map(|metrics| metrics.start_snapshot()),
+            read_span,
         };
         snapshot.connection.execute_batch("BEGIN TRANSACTION")?;
         snapshot.commit_id = snapshot.connection.query_row(
