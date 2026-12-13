@@ -18,6 +18,8 @@ The generated file contains one 256-bit random operator token, represented by 64
 
 The server requires `ANALYTICS_AUTH_FILE`. It binds to `127.0.0.1:3210` unless a different numeric socket address is provided. `ANALYTICS_QUEUE_CAPACITY` sets each of two independent waiting queue sizes (mutation/admin and analytical reads), from 1 to 1024, default 64 each, in addition to executing work. The analytical pool has two native worker threads; schema staging keeps its separate reader. Create the database's parent directory before starting if it differs from the generated authentication directory.
 
+`ANALYTICS_READ_TIMEOUT_MS` sets the analytical read budget, from 1 to 300000 milliseconds, default 5000. It includes waiting in the read queue, native snapshot startup, and evaluation for queries, subscription setup, and each refresh. It does not change ingestion/synchronous deployment limits or the separate staged-job policy. Native interruption and cleanup are cooperative; this value is not a guaranteed response or cleanup completion time.
+
 Use TLS termination and connection/header/write timeout limits at a reverse proxy for remote deployment. Built-in limits cover request processing and upgraded WebSockets; they do not bound every raw TCP connection lifetime. Docker packaging and production deployment hardening are still pending.
 
 ## Credentials and origins
@@ -106,6 +108,7 @@ Data-route errors use an `error` object with a stable code and a human-readable 
 | 400 | Invalid JSON, query, batch, or protocol input |
 | 401 | Missing/invalid key, with `WWW-Authenticate: Bearer` |
 | 403 | Missing permission or disallowed Origin |
+| 408 | Analytical read cancelled (`read_cancelled`), when an awaiting caller remains |
 | 409 | Idempotency or schema version/compatibility conflict |
 | 413 | HTTP body exceeds 1 MiB |
 | 422 | Schema validation scan/work limit reached; no new state committed |
@@ -114,6 +117,8 @@ Data-route errors use an `error` object with a stable code and a human-readable 
 | 500 | Database failure; internal storage details are redacted |
 
 On timeout or lost response, retry a write with the **same request ID and same events**. Cancelling a queued request skips it before execution when possible. A request already executing is allowed to commit, updates subscriptions, and preserves its receipt even if the caller has disconnected. A timeout is not evidence of rollback.
+
+Analytical budget expiration returns `deadline_exceeded` with HTTP 504, or the same error code in a WebSocket error frame. No partial analytical result is published. Native budget errors follow snapshot cleanup; the separate outer HTTP deadline can return earlier while the dropped handler requests native cancellation. A client abort does not prove that the server has already observed disconnection. WebSocket sessions continue receiving close/shutdown while evaluating a read and cancel that evaluation when teardown is observed. The SDK reconnects after deadline errors using backoff and a fresh reset snapshot unless reconnect is disabled.
 
 For schema deployment, retry the same request ID, expected version, and descriptor. The [deployment contract](schema-deployment.md) specifies `schema_version_conflict`, `schema_incompatible`, the deploy-only admin scope, history validation, and synchronous scan limits. A schema commit triggers subscription visibility advances while leaving minute rows unchanged.
 
@@ -161,9 +166,10 @@ The server sends Ping frames every 20 seconds by default. Browsers answer these 
 - Both bounded foreground queues use immediate admission and the existing overload response. Saturating the read queue does not consume mutation queue capacity; per-tenant fair scheduling is still pending.
 - Reads begin their snapshot at execution, rather than queue admission. In-flight reads may return an older commit than a concurrent write; a query started after awaiting a mutation receipt observes at least that commit. Independent reads can finish out of order and do not form one dashboard snapshot.
 - Default active HTTP request work is limited to 32 and upgraded WebSocket sessions to 64, including unauthenticated sessions.
-- The HTTP/body-processing deadline is 10 seconds. Subscription evaluation also has a deadline. Native work already started is not forcibly interrupted by these deadlines.
-- Analytical snapshots remain inside synchronous read commands and are dropped before replying; the transport does not hold native snapshots across socket waits. Concurrency is bounded, but native memory and snapshot duration do not yet have hard limits.
-- Shutdown stops admission, closes WebSocket tasks, drains accepted live commands on both queues, and joins the owner and read workers before completing. Ordinary executing reads are allowed to finish; only staged validation currently has native interruption.
+- The HTTP/body-processing deadline is 10 seconds. The independent native read budget defaults to five seconds. Dropping an analytical request future, including at the HTTP deadline, cancels that read; running writes and synchronous deployments remain allowed to commit.
+- A dedicated watchdog retries read interruption about every 10 milliseconds without depending on mutation-owner progress. Each request registers its actual evaluation connection; the writer and staging reader are never interrupted by this watchdog.
+- Analytical snapshots remain inside synchronous read commands. They unregister interruption before rollback/disconnect and clean up before success/native budget error delivery. Native memory and cleanup duration still have no hard limit; an outer transport timeout can reply while cleanup is pending.
+- Shutdown stops admission, closes WebSocket tasks, cancels executing analytical reads, rejects queued reads, drains accepted mutation/admin commands, and joins the owner/read workers before completing. Staged jobs retain their separate interrupt-and-resume policy.
 
 The daemon handles Ctrl+C and has a Unix SIGTERM path. Linux execution remains a separate validation gate; the current development checks run on Windows.
 

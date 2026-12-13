@@ -25,7 +25,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         return init_auth(&args[1], &args[2]);
     }
     if args.is_empty() || args.len() > 2 {
-        return Err("usage: analytics-db-server <database> [127.0.0.1:3210]; set ANALYTICS_AUTH_FILE; optionally ANALYTICS_QUEUE_CAPACITY".into());
+        return Err("usage: analytics-db-server <database> [127.0.0.1:3210]; set ANALYTICS_AUTH_FILE; optionally ANALYTICS_QUEUE_CAPACITY and ANALYTICS_READ_TIMEOUT_MS".into());
     }
     let auth_path =
         std::env::var_os("ANALYTICS_AUTH_FILE").ok_or("ANALYTICS_AUTH_FILE is required")?;
@@ -40,6 +40,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Err(std::env::VarError::NotPresent) => 64,
         Err(_) => return Err("ANALYTICS_QUEUE_CAPACITY must be valid UTF-8".into()),
     };
+    let read_timeout = match std::env::var("ANALYTICS_READ_TIMEOUT_MS") {
+        Ok(value) => std::time::Duration::from_millis(value.parse::<u64>()?),
+        Err(std::env::VarError::NotPresent) => std::time::Duration::from_secs(5),
+        Err(_) => return Err("ANALYTICS_READ_TIMEOUT_MS must be valid UTF-8".into()),
+    };
     let bind: std::net::SocketAddr = args
         .get(1)
         .map(String::as_str)
@@ -47,7 +52,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .parse()?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let address = listener.local_addr()?;
-    let (owner, worker) = Coordinator::start(&args[0], capacity)?;
+    let (owner, worker) = Coordinator::start_with_read_timeout(&args[0], capacity, read_timeout)?;
     let server = AnalyticsServer::new(owner, auth);
     let shutdown = server.clone();
     eprintln!("analytics server listening at {address}; protocol version 1");
