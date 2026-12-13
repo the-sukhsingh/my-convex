@@ -321,17 +321,43 @@ impl Engine {
 pub struct Snapshot {
     connection: Connection,
     pub(crate) commit_id: i64,
+    registration: Option<crate::read_control::Registration>,
 }
 
 impl Snapshot {
+    #[cfg(test)]
+    pub(crate) fn test_long_read(&self) -> Result<(), AnalyticsError> {
+        self.connection.query_row(
+            "SELECT sum(sin(i::DOUBLE)) FROM range(1000000000) r(i)",
+            [],
+            |row| row.get::<_, f64>(0),
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn open(connection: Connection) -> Result<Self, AnalyticsError> {
-        connection.execute_batch("BEGIN TRANSACTION")?;
-        // Construct the guard before the first read so every error path rolls
-        // back the native transaction as well.
+        Self::open_registered(connection, None)
+    }
+
+    pub(crate) fn open_cancellable(
+        connection: Connection,
+        registration: crate::read_control::Registration,
+    ) -> Result<Self, AnalyticsError> {
+        Self::open_registered(connection, Some(registration))
+    }
+
+    fn open_registered(
+        connection: Connection,
+        registration: Option<crate::read_control::Registration>,
+    ) -> Result<Self, AnalyticsError> {
+        // Construct the guard before BEGIN/catalog reads. Even an opening error
+        // must unregister interruption before the native connection disconnects.
         let mut snapshot = Self {
             connection,
             commit_id: 0,
+            registration,
         };
+        snapshot.connection.execute_batch("BEGIN TRANSACTION")?;
         snapshot.commit_id = snapshot.connection.query_row(
             "SELECT commit_id FROM catalog WHERE singleton = true",
             [],
@@ -412,6 +438,10 @@ impl Snapshot {
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
+        // The pinned native crate disconnects before clearing its interrupt
+        // pointer. Serialize unregister with any watchdog tick before rollback
+        // and connection destruction; never race interrupt with disconnect.
+        self.registration.take();
         let _ = self.connection.execute_batch("ROLLBACK");
     }
 }
@@ -423,6 +453,34 @@ fn fingerprint(payload: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_opening_errors_unregister_before_connection_cleanup() {
+        use crate::read_control::{ReadControl, StopReason, Watchdog};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("opening-error.duckdb");
+        let watchdog = Watchdog::start(1).unwrap();
+        let old = ReadControl::new(std::time::Duration::from_secs(30));
+        {
+            let connection = Connection::open(&path).unwrap(); // No catalog yet.
+            let registration =
+                watchdog
+                    .monitor
+                    .register(0, old.clone(), connection.interrupt_handle());
+            assert!(Snapshot::open_cancellable(connection, registration).is_err());
+        }
+        // Reopening releases the first connection's file lock. Re-registering
+        // the slot proves the constructor error did not leave an active read.
+        let engine = Engine::open(&path).unwrap();
+        let connection = engine.schema_reader_connection().unwrap();
+        let control = ReadControl::new(std::time::Duration::from_secs(30));
+        let registration = watchdog
+            .monitor
+            .register(0, control, connection.interrupt_handle());
+        old.stop(StopReason::Cancelled);
+        let snapshot = Snapshot::open_cancellable(connection, registration).unwrap();
+        assert_eq!(snapshot.commit_id(), "0");
+    }
 
     #[test]
     fn forward_guard_failure_rolls_back_with_a_rejected_source_transaction() {

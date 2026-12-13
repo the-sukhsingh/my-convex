@@ -5,6 +5,7 @@ mod coordinator;
 mod engine;
 mod model;
 mod query_reader;
+mod read_control;
 mod schema_catalog;
 mod schema_definition;
 mod schema_reader;
