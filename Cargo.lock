@@ -39,6 +39,7 @@ dependencies = [
  "duckdb",
  "futures-util",
  "getrandom 0.4.4",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
