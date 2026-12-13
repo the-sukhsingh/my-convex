@@ -5,9 +5,9 @@ import { cpus, release as osRelease, totalmem } from "node:os";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { AnalyticsClient, ApiError, defineSchema, defineEventTable, mutation, query, v } from "@analytics-db/sdk";
-import { binaryHash, launch, sampleFiles, waitFor } from "./benchmark-process.mjs";
+import { binaryHash, launch, launchReaders, sampleFiles, waitFor } from "./benchmark-process.mjs";
 import { BenchmarkError, combineMetrics, createWorkload, dayMs, eventNames, observation, parseOptions, Pacer, telemetrySummary,
-  summarize, verifyObservations, viewFor, visibilitySamples } from "./mixed-workload.mjs";
+  summarize, verifyObservations, visibilitySamples } from "./mixed-workload.mjs";
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const metric = () => ({ success: [], overloaded: [], deadline_exceeded: [], cancelled: [], unexpected: [] });
@@ -22,35 +22,36 @@ async function main() {
   const database = join(directory, "analytics.duckdb"), authFile = join(directory, "auth.json"), spill = join(directory, "spill");
   const binary = resolve(process.env.ANALYTICS_SERVER_BIN ?? join("target", config.release ? "release" : "debug",
     process.platform === "win32" ? "analytics-db-server.exe" : "analytics-db-server"));
-  const report = { formatVersion: 2, kind: "mixed-http-websocket", status: "failed", config,
+  const report = { formatVersion: 3, kind: "mixed-http-websocket", status: "failed", config,
     artifacts: directory, platform: { os: process.platform, architecture: process.arch, release: osRelease(),
       node: process.version, logicalCpus: cpus().length, cpu: cpus()[0]?.model, hostMemoryBytes: totalmem() },
     binary: { path: binary, profile: process.env.ANALYTICS_SERVER_BIN ? "external-unverified" : config.release ? "release-path" : "debug-path" },
     limitations: ["closed-loop single-producer local workload; no production capacity or open-loop SLO claim",
-      "SDK parsing and row hashing consume load-generator CPU; validation runs after load",
+      "HTTP readers run in a separate owned process; IPC and main-process subscription hashing still consume client CPU",
       "file/process peaks are sampled and may miss peaks; server telemetry includes warmup/drain",
       "ack-to-subscription visibility is not event freshness; coalesced advances cover multiple commits",
       "no funnel/retention/staging workload, schema deployment, reconnect cursor replay, or cold retained-data gate",
       "persistent data retained; termination may be abrupt on Windows; reopen validation is outside timing"] };
   const clients = [], watches = [], observations = [], arrivals = [], acks = [];
   const http = [], writes = [], transitions = [], readHeads = [];
-  const readPacer = new Pacer(config.readRate), writePacer = new Pacer(config.writeRate);
-  let daemon, sampler, timer, failure, phase = "setup", done = false, tasks = [], cancelScheduled = 0, latestAcknowledged = 0;
+  const writePacer = new Pacer(config.writeRate);
+  let daemon, readerProcess, sampler, timer, failure, phase = "setup", done = false, cancelScheduled = 0, latestAcknowledged = 0;
   const fail = error => { failure ??= error; };
   const check = () => { if (failure) throw failure; };
   const pace = async pacer => {
     for (;;) { const delay = pacer.delay(performance.now()); if (!delay || done || failure) return; await pause(Math.ceil(delay)); }
   };
-  const record = (tenant, view, result) => {
+  const append = value => {
     if (observations.length >= 100000) throw new BenchmarkError("observation-budget");
-    observations.push(observation(tenant, view, result));
+    observations.push(value);
   };
+  const record = (tenant, view, result) => append(observation(tenant, view, result));
   const outcome = (error, signal) => signal?.aborted ? "cancelled"
     : error instanceof ApiError && ["overloaded", "deadline_exceeded"].includes(error.code) ? error.code : "unexpected";
   try {
     report.binary.sha256 = await binaryHash(binary);
     report.driverSha256 = Object.fromEntries(await Promise.all([
-      "benchmark-mixed.mjs", "benchmark-process.mjs", "mixed-workload.mjs",
+      "benchmark-mixed.mjs", "benchmark-process.mjs", "benchmark-readers.mjs", "mixed-workload.mjs",
     ].map(async name => [name, await binaryHash(new URL(name, import.meta.url))])));
     const plan = createWorkload(config);
     const keys = plan.tenants.map(tenantId => ({ token: randomBytes(32).toString("hex"), tenantId, permissions: ["read", "ingest"] }));
@@ -61,7 +62,6 @@ async function main() {
     const schema = defineSchema({ events: defineEventTable(Object.fromEntries(eventNames.map(name => [name,
       v.object({ plan: v.string(), sequence: v.int64(), payload: v.string() })]))) });
     const track = mutation({ schema }), all = query({ schema });
-    const refs = new Map([[undefined, all], ...eventNames.map(event => [event, query({ schema, event })])]);
     const full = { fromMs: 0, toMs: dayMs };
     for (const key of keys) {
       const client = new AnalyticsClient({ url, token: key.token, timeoutMs: 15000, onListenerError: fail });
@@ -97,39 +97,23 @@ async function main() {
       if (baseline.freshThroughCommit !== 0n || baseline.rows.length) throw new BenchmarkError("nonempty-baseline");
       record(keys[index].tenantId, full, baseline);
     }
+    readerProcess = launchReaders(url, keys, config, { fail, record: attempt => {
+      if (!Number.isInteger(attempt.index) || !http[attempt.index]?.[attempt.kind]
+        || !Number.isFinite(attempt.latencyMs) || attempt.latencyMs < 0) throw new BenchmarkError("reader-protocol");
+      http[attempt.index][attempt.kind].push(attempt.latencyMs);
+      if (attempt.cancelScheduled) cancelScheduled++;
+      if (attempt.observation) { append(attempt.observation); readHeads.push(attempt.observation.commit); }
+    } });
+    report.readerProcess = { pid: readerProcess.pid };
+    await readerProcess.ready;
     phase = "load";
     const loopStart = performance.eventLoopUtilization(), cpuStart = process.cpuUsage(), started = performance.now();
     sampler = sampleFiles(database, spill);
     timer = setTimeout(() => {
       fail(new BenchmarkError("load-timeout")); done = true; clients.forEach(client => client.close());
+      readerProcess.close().catch(fail);
     }, config.maxMs);
-    tasks = Array.from({ length: config.readers }, (_, reader) => (async () => {
-      const index = reader < keys.length ? reader : 0, client = clients[index], tenant = keys[index].tenantId;
-      let previous = 0;
-      for (let iteration = 0; !done && !failure; iteration++) {
-        await pace(readPacer);
-        if (done || failure) break;
-        const view = viewFor(reader, iteration), controller = new AbortController();
-        const cancel = config.cancelEvery > 0 && (reader + iteration) % config.cancelEvery === 0;
-        let abortTimer;
-        if (cancel) { cancelScheduled++; abortTimer = setTimeout(() => controller.abort(), 2); }
-        const requested = performance.now(), minimumCommit = latestAcknowledged;
-        let result, error;
-        try { result = await client.query(refs.get(view.event), { fromMs: view.fromMs, toMs: view.toMs }, { signal: controller.signal }); }
-        catch (caught) { error = caught; }
-        finally { clearTimeout(abortTimer); }
-        const ended = performance.now(), kind = error ? outcome(error, controller.signal) : "success";
-        http[index][kind].push(ended - requested);
-        if (result) {
-          record(tenant, view, result);
-          const head = Number(result.freshThroughCommit);
-          if (head < previous || head < minimumCommit) throw new BenchmarkError("http-visibility-regression");
-          previous = head; readHeads.push(head);
-        }
-        if (kind === "unexpected") { fail(new BenchmarkError("http-query-error")); break; }
-        if (kind !== "success") await pause(10);
-      }
-    })().catch(fail));
+    await readerProcess.start();
     for (const delivery of plan.deliveries) {
       check();
       const { step, replay } = delivery, index = plan.tenants.indexOf(step.tenant);
@@ -153,10 +137,14 @@ async function main() {
         || receipt.inserted !== step.inserted || receipt.duplicates !== step.duplicates) throw new BenchmarkError("receipt-mismatch");
       latestAcknowledged = Math.max(latestAcknowledged, Number(receipt.commitId));
       if (!replay) acks.push({ tenant: step.tenant, commit: step.commit, atMs: performance.now() });
+      await readerProcess.acknowledge(latestAcknowledged);
     }
     const ingestionEnded = performance.now();
     done = true;
-    await Promise.all(tasks); check();
+    const readerReport = await readerProcess.stop(); check();
+    report.readerProcess = readerReport.resources;
+    if (readerReport.attempts !== http.reduce((count, metric) => count + Object.values(metric).reduce((n, list) => n + list.length, 0), 0)
+      || readerReport.acknowledgedThroughCommit !== latestAcknowledged) throw new BenchmarkError("reader-incomplete");
     await waitFor(() => watches.every(watch => watch.getSnapshot().status === "live"
       && watch.getSnapshot().result.freshThroughCommit === BigInt(plan.steps.length)), check);
     clearTimeout(timer); timer = undefined;
@@ -168,7 +156,8 @@ async function main() {
       clientEventLoopUtilization: performance.eventLoopUtilization(loopStart).utilization,
       clientCpuPercentOneCore: (() => { const cpu = process.cpuUsage(cpuStart);
         return (cpu.user + cpu.system) / 10 / (performance.now() - started); })(),
-      readRateCap: config.readRate, writeRateCap: config.writeRate };
+      readRateCap: config.readRate, writeRateCap: config.writeRate,
+      clientMeasurementScope: "writer/subscriptions process; HTTP readers reported in readerProcess" };
     if (!report.load.intermediateHttpSnapshots) throw new BenchmarkError("no-overlap");
     report.tenants = plan.tenants.map((tenant, index) => ({ tenant,
       insertedEvents: plan.steps.filter(step => step.tenant === tenant).reduce((sum, step) => sum + step.inserted, 0),
@@ -194,10 +183,10 @@ async function main() {
     phase = "verify";
     report.verification = { ...verifyObservations(observations, plan.steps), reopened: true, receipts: plan.deliveries.length };
     report.status = "passed";
-  } catch (error) { report.failurePhase = phase; report.failureReason = error instanceof BenchmarkError ? error.code : "unexpected"; }
+  } catch (error) { const reason = failure ?? error; report.failurePhase = phase; report.failureReason = reason instanceof BenchmarkError ? reason.code : "unexpected"; }
   finally {
     done = true; clearTimeout(timer); clients.forEach(client => client.close());
-    await Promise.allSettled(tasks);
+    try { await readerProcess?.close(); } catch { report.status = "failed"; report.failurePhase = "reader-cleanup"; }
     try { if (sampler) report.files = await sampler.stop(); } catch { report.status = "failed"; report.failurePhase = "file-sampling"; }
     try { await daemon?.stop(); } catch { report.status = "failed"; report.failurePhase = "daemon-cleanup"; }
     try { await unlink(authFile); } catch (error) { if (error.code !== "ENOENT") { report.status = "failed"; report.failurePhase = "credential-cleanup"; } }

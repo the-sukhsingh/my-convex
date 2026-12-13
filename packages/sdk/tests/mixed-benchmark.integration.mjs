@@ -21,10 +21,10 @@ async function fixture(t) {
   return directory;
 }
 
-async function run(root, env = {}) {
+async function run(root, env = {}, maxMs = "30000", writeRate = "0") {
   const child = spawn(process.execPath, ["scripts/benchmark-mixed.mjs", "--artifact-root", root,
     "--batches", "10", "--batch-size", "12", "--tenants", "2", "--readers", "8",
-    "--queue", "2", "--cancel-every", "3", "--property-bytes", "32", "--max-ms", "30000"],
+    "--queue", "2", "--cancel-every", "3", "--property-bytes", "32", "--max-ms", maxMs, "--write-rate", writeRate],
   { env: { ...process.env, ...env }, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "", stderr = "";
   child.stdout.on("data", chunk => { stdout += chunk; });
@@ -43,6 +43,7 @@ test("mixed HTTP/WebSocket benchmark verifies overlapping snapshots, receipts an
   const { code, report } = await run(root);
   assert.equal(code, 0, JSON.stringify(report));
   assert.equal(report.status, "passed");
+  assert.equal(report.formatVersion, 3);
   assert.equal(report.load.uniqueEvents, 120);
   assert.equal(report.load.uniqueCommits, 11);
   assert.equal(report.verification.receipts, 13);
@@ -55,10 +56,28 @@ test("mixed HTTP/WebSocket benchmark verifies overlapping snapshots, receipts an
   assert(report.tenants.every(tenant => tenant.ackToSubscriptionVisibility.missingCommits.length === 0));
   assert(report.serverTelemetry.samples >= 2);
   assert(report.serverTelemetry.last.counters.refresh_attempts > 0);
+  assert.equal(report.serverTelemetry.last.reads.waiting, 0);
+  assert.equal(report.serverTelemetry.last.reads.activeSnapshots, 0);
+  assert(report.serverTelemetry.last.reads.snapshotCleanup.count > 0);
+  assert(report.readerProcess.rssSampledPeakBytes > 0);
+  assert(report.readerProcess.cpuPercentOneCore >= 0);
+  assert.notEqual(report.readerProcess.pid, report.serverTelemetry.last.pid);
+  assert.equal(report.driverSha256["benchmark-readers.mjs"].length, 64);
   if (process.platform === "win32") assert(report.serverTelemetry.rssSampledPeakBytes > 0);
   assert.equal(report.load.readRateCap, 60);
   assert.equal(report.binary.sha256.length, 64);
   assert((await readdir(report.artifacts)).includes("analytics.duckdb"));
+  assert.throws(() => process.kill(report.readerProcess.pid, 0), { code: "ESRCH" });
+});
+
+test("load deadline stops the reader process and retains received outcome samples", { timeout: 30000 }, async t => {
+  const root = await fixture(t);
+  const { code, report } = await run(root, {}, "1000", "1");
+  assert.notEqual(code, 0);
+  assert.equal(report.failurePhase, "load");
+  assert.equal(report.failureReason, "load-timeout");
+  assert(report.summary.http.attempts > 0);
+  assert.throws(() => process.kill(report.readerProcess.pid, 0), { code: "ESRCH" });
 });
 
 test("failed daemon startup produces a failed report and removes temporary credentials", { timeout: 30000 }, async t => {
