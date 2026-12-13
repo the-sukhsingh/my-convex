@@ -541,10 +541,14 @@ async fn send(socket: &mut WebSocket, value: Value, deadline: Duration) -> bool 
         close(socket, 1009, "result too large", deadline).await;
         return false;
     }
-    matches!(
-        timeout(deadline, socket.send(Message::Text(text.into()))).await,
-        Ok(Ok(()))
-    )
+    send_before_deadline(socket.send(Message::Text(text.into())), deadline).await
+}
+
+async fn send_before_deadline<E>(
+    sending: impl std::future::Future<Output = Result<(), E>>,
+    deadline: Duration,
+) -> bool {
+    matches!(timeout(deadline, sending).await, Ok(Ok(())))
 }
 
 async fn close(socket: &mut WebSocket, code: u16, reason: &'static str, deadline: Duration) {
@@ -780,6 +784,8 @@ mod read_tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
     use tokio::sync::oneshot;
+
+    mod stress;
 
     const KEY: &str = "synthetic-read-cancellation-test-key-0000";
 

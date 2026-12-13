@@ -41,6 +41,7 @@ tokio = { version = "=1.54.2", features = ["rt-multi-thread", "macros", "net", "
 libc = "=0.2.191"
 
 [dev-dependencies]
+tokio = { version = "=1.54.2", features = ["io-util"] }
 futures-util = { version = "=0.3.34", features = ["sink"] }
 reqwest = { version = "=0.12.28", default-features = false, features = ["json"] }
 tempfile = "3"
