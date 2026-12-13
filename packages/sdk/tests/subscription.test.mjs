@@ -105,6 +105,31 @@ test("authorization and policy errors are terminal and do not leak keys", async 
   }
 });
 
+test("native read deadlines reconnect with retained data and honor reconnect opt-out", async () => {
+  for (const baseline of [false, true]) {
+    const { client, sockets } = fixture();
+    const sub = client.watchQuery(activity, range, { minReconnectMs: 1, maxReconnectMs: 1 });
+    await tick(); sockets[0].open();
+    if (baseline) sockets[0].message({ type: "snapshot", reset: true, result: result("1") });
+    sockets[0].message({ type: "error", error: { code: "deadline_exceeded", message: "analytical read deadline exceeded" } });
+    assert.equal(sub.getSnapshot().status, "reconnecting");
+    assert.equal(sub.getSnapshot().result?.freshThroughCommit, baseline ? 1n : undefined);
+    await until(() => sockets.length === 2);
+    sockets[1].open();
+    sockets[1].message({ type: "snapshot", reset: true, result: result("2") });
+    assert.equal(sub.getSnapshot().status, "live");
+    assert.equal(sub.getSnapshot().result.freshThroughCommit, 2n);
+    client.close();
+  }
+  const { client, sockets } = fixture();
+  const sub = client.watchQuery(activity, range, { reconnect: false });
+  await tick(); sockets[0].open();
+  sockets[0].message({ type: "error", error: { code: "deadline_exceeded", message: "analytical read deadline exceeded" } });
+  assert.equal(sub.getSnapshot().status, "error");
+  assert.equal(sub.getSnapshot().error.code, "deadline_exceeded");
+  client.close();
+});
+
 test("cancelled token provider and reconnect timers cannot resurrect a closed subscription", async () => {
   let resolveToken;
   const { client, sockets } = fixture({ token: () => new Promise(resolve => { resolveToken = resolve; }) });

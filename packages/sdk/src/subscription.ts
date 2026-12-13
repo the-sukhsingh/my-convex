@@ -131,7 +131,7 @@ export class QuerySubscription<A = TimeRange> {
             const detail = plainObject(frame.error);
             if (typeof detail.code !== "string" || typeof detail.message !== "string") throw new ProtocolError();
             this.#failed(generation, new ApiError(detail.code, detail.message),
-              ["unavailable", "overloaded", "timeout"].includes(detail.code));
+              ["unavailable", "overloaded", "timeout", "deadline_exceeded"].includes(detail.code));
             return;
           }
           let result: QueryResult;
