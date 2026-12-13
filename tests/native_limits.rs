@@ -187,6 +187,14 @@ async fn daemon_accepts_explicit_budgets_and_recovers_acknowledged_writes_after_
         .unwrap();
     assert_eq!(completed["reads"]["activeSnapshots"], 0);
     assert_eq!(completed["reads"]["waiting"], 0);
+    assert!(completed["reads"]["oldestSnapshotAgeUs"].is_null());
+    assert!(completed["reads"]["oldestStoppingSnapshotAgeUs"].is_null());
+    assert_eq!(completed["reads"]["stoppingSnapshots"], 0);
+    // A successful HTTP response drops its future only after native release.
+    // That late drop must not manufacture a cancellation duration.
+    for cause in ["cancelled", "deadline", "shutdown"] {
+        assert_eq!(completed["reads"]["stopToRelease"][cause]["count"], 0);
+    }
     #[cfg(windows)]
     assert!(
         samples

@@ -1113,6 +1113,17 @@ mod tests {
             let metrics = owner.read_telemetry();
             assert_eq!(metrics["activeSnapshots"], 0);
             assert_eq!(metrics["snapshotCleanup"]["count"], completed_before + 1);
+            assert_eq!(metrics["stopToRelease"]["deadline"]["count"], operation + 1);
+            assert!(
+                metrics["stopToRelease"]["deadline"]["maxUs"]
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            );
+            assert_eq!(metrics["stopToRelease"]["cancelled"]["count"], 0);
+            assert_eq!(metrics["stoppingSnapshots"], 0);
+            assert!(metrics["oldestSnapshotAgeUs"].is_null());
+            assert!(metrics["oldestStoppingSnapshotAgeUs"].is_null());
             let fresh = owner.query(tenant(), query()).await.unwrap();
             assert_eq!(fresh.fresh_through_commit, "1");
             assert_eq!(fresh.rows[0].count, "1");
@@ -1141,6 +1152,11 @@ mod tests {
             let running = tokio::spawn(async move { caller.query(tenant(), query()).await });
             ready.await.unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let metrics = owner.read_telemetry();
+            assert_eq!(metrics["activeSnapshots"], 1);
+            assert!(metrics["oldestSnapshotAgeUs"].as_u64().unwrap() >= 50_000);
+            assert_eq!(metrics["stoppingSnapshots"], 0);
+            assert_eq!(metrics["stopToRelease"]["cancelled"]["count"], index);
             let writer = owner.clone();
             let mutation = tokio::spawn(async move {
                 writer
@@ -1161,6 +1177,12 @@ mod tests {
             .unwrap();
             assert_eq!(fresh.rows[0].count, "1");
             assert_eq!(fresh.fresh_through_commit, receipt.commit_id);
+            let metrics = owner.read_telemetry();
+            assert_eq!(metrics["stopToRelease"]["cancelled"]["count"], index + 1);
+            assert_eq!(metrics["stopToRelease"]["deadline"]["count"], 0);
+            assert_eq!(metrics["stoppingSnapshots"], 0);
+            assert!(metrics["oldestSnapshotAgeUs"].is_null());
+            assert!(metrics["oldestStoppingSnapshotAgeUs"].is_null());
         }
         held_reader.send(()).unwrap();
         worker.shutdown().await.unwrap();
@@ -1193,6 +1215,11 @@ mod tests {
             Err(CoordinatorError::ReadDeadlineExceeded)
         ));
         worker.shutdown().await.unwrap();
+        let metrics = owner.read_telemetry();
+        assert_eq!(metrics["activeSnapshots"], 0);
+        assert!(metrics["oldestSnapshotAgeUs"].is_null());
+        // Expiry while queued never becomes a native stop-to-release sample.
+        assert_eq!(metrics["stopToRelease"]["deadline"]["count"], 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1219,6 +1246,12 @@ mod tests {
             running.await.unwrap(),
             Err(CoordinatorError::Unavailable)
         ));
+        let metrics = owner.read_telemetry();
+        assert_eq!(metrics["stopToRelease"]["shutdown"]["count"], 1);
+        assert_eq!(metrics["stopToRelease"]["cancelled"]["count"], 0);
+        assert_eq!(metrics["activeSnapshots"], 0);
+        assert!(metrics["oldestSnapshotAgeUs"].is_null());
+        assert!(metrics["oldestStoppingSnapshotAgeUs"].is_null());
         let mut reopened = Engine::open(&path).unwrap();
         assert_eq!(reopened.snapshot().unwrap().commit_id(), receipt.commit_id);
         assert!(
