@@ -1,6 +1,12 @@
 //! Authenticated transport for the fixed analytical API. This does not execute
 //! application JavaScript or expose SQL supplied by clients.
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     Extension, Json, Router,
@@ -61,6 +67,7 @@ struct ServerState {
     sockets: Arc<Semaphore>,
     shutdown: watch::Sender<bool>,
     counters: Counters,
+    data_sends: AtomicU64,
     started: std::time::Instant,
 }
 
@@ -103,6 +110,7 @@ impl AnalyticsServer {
                 options,
                 shutdown,
                 counters: Counters::default(),
+                data_sends: AtomicU64::new(0),
                 started: std::time::Instant::now(),
             }),
         })
@@ -129,7 +137,8 @@ impl AnalyticsServer {
             "process":crate::telemetry::resources(), "counters":self.state.counters.snapshot(),
             "reads":self.state.owner.read_telemetry(),
             "gauges":{"httpActive":self.state.options.max_http_requests - self.state.requests.available_permits(),
-                "websocketsActive":self.state.options.max_websockets - self.state.sockets.available_permits()}})
+                "websocketsActive":self.state.options.max_websockets - self.state.sockets.available_permits(),
+                "dataSendsActive":self.state.data_sends.load(Ordering::Relaxed)}})
     }
 
     /// Signal WebSocket tasks before awaiting Axum's graceful HTTP shutdown.
@@ -527,6 +536,10 @@ struct SubscribeRequest {
 
 async fn send(socket: &mut WebSocket, value: Value, deadline: Duration) -> bool {
     let text = value.to_string();
+    send_text(socket, text, deadline).await
+}
+
+async fn send_text(socket: &mut WebSocket, text: String, deadline: Duration) -> bool {
     if text.len() > MAX_WIRE_BYTES {
         let error = ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -549,6 +562,35 @@ async fn send_before_deadline<E>(
     deadline: Duration,
 ) -> bool {
     matches!(timeout(deadline, sending).await, Ok(Ok(())))
+}
+
+// A cancelled partial data frame must not be followed by another write on the
+// same transport. Both callers return immediately on false and drop the socket.
+async fn send_data(
+    state: &ServerState,
+    socket: &mut WebSocket,
+    value: Value,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    // Finish synchronous encoding before observing send-stage liveness. Check
+    // shutdown afterwards so it cannot be lost while encoding monopolizes a poll.
+    let text = value.to_string();
+    if *shutdown.borrow() {
+        return false;
+    }
+    struct Active<'a>(&'a AtomicU64);
+    impl Drop for Active<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    increment(&state.data_sends);
+    let _active = Active(&state.data_sends);
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => false,
+        sent = send_text(socket, text, state.options.send_timeout) => sent,
+    }
 }
 
 async fn close(socket: &mut WebSocket, code: u16, reason: &'static str, deadline: Duration) {
@@ -713,7 +755,7 @@ async fn socket_session(state: Arc<ServerState>, mut socket: WebSocket) {
     let mut last_sent = initial.fresh_through_commit.clone();
     let first_frame = json!({"type":"snapshot", "protocolVersion":PROTOCOL_VERSION,"reset":true,"result":initial});
     drop(initial);
-    if !send(&mut socket, first_frame, state.options.send_timeout).await {
+    if !send_data(&state, &mut socket, first_frame, &mut shutdown).await {
         increment(&state.counters.data_send_failures);
         return;
     }
@@ -757,7 +799,7 @@ async fn socket_session(state: Arc<ServerState>, mut socket: WebSocket) {
                     Some(result) => json!({"type":"update","protocolVersion":PROTOCOL_VERSION,"result":result}),
                     None => json!({"type":"advance","protocolVersion":PROTOCOL_VERSION,"freshThroughCommit":head}),
                 };
-                if !send(&mut socket, message, state.options.send_timeout).await { increment(&state.counters.data_send_failures); return; }
+                if !send_data(&state, &mut socket, message, &mut shutdown).await { increment(&state.counters.data_send_failures); return; }
                 last_sent = head;
             }
             _ = heartbeat.tick() => {
@@ -798,6 +840,7 @@ mod read_tests {
         task: tokio::task::JoinHandle<std::io::Result<()>>,
         client: reqwest::Client,
         address: std::net::SocketAddr,
+        writes: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Fixture {
@@ -827,8 +870,17 @@ mod read_tests {
             options: ServerOptions,
             send_buffer: Option<u32>,
         ) -> Self {
+            Self::configured_at(":memory:", read_timeout, options, send_buffer).await
+        }
+
+        async fn configured_at(
+            path: impl AsRef<std::path::Path>,
+            read_timeout: Duration,
+            options: ServerOptions,
+            send_buffer: Option<u32>,
+        ) -> Self {
             let (owner, worker) =
-                Coordinator::start_with_read_timeout(":memory:", 8, read_timeout).unwrap();
+                Coordinator::start_with_read_timeout(path, 8, read_timeout).unwrap();
             let auth = AuthConfig::from_json(
                 json!({"keys":[{"token":KEY,"tenantId":"one","permissions":["read"]}]})
                     .to_string()
@@ -843,6 +895,8 @@ mod read_tests {
             socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
             let listener = socket.listen(128).unwrap();
             let address = listener.local_addr().unwrap();
+            let writes = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+            let listener = tcp::Listener::new(listener, writes.clone());
             let router = server.router();
             let (stop, stopped) = oneshot::channel();
             let task = tokio::spawn(async move {
@@ -865,6 +919,7 @@ mod read_tests {
                 task,
                 client,
                 address,
+                writes,
             }
         }
 
