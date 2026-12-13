@@ -41,6 +41,7 @@ Implemented:
 - Snapshot-owned registration that fences interruption before native rollback/disconnect, startup-error cleanup, active/queued read cancellation on shutdown, and WebSocket teardown handling during evaluation.
 - Round-robin foreground read scheduling by trusted tenant, FIFO within a tenant, and a per-tenant waiting cap of half the global read capacity rounded up. Query/setup/refresh share the quota; abandoned entries are reclaimed before admission/dequeue, and reader exit rejects orphaned work.
 - Explicit shared native buffer-manager memory, spill-storage, and execution-thread budgets applied before catalog initialization and reader cloning. `NativeLimits` and daemon environment variables replace implicit host-dependent defaults; see [native resource budgets](native-resource-limits.md).
+- A bounded mixed HTTP/WebSocket load driver with a hot tenant, varying query ranges, duplicates/replays, late events, client cancellations, persistent reopen, and an independent commit-prefix result oracle. It records per-tenant/overall latency and outcomes, acknowledgment-to-subscription visibility, binary/driver hashes, and sampled file/client metrics. See the [benchmark guide](mixed-workload-benchmark.md).
 
 ## Validation
 
@@ -73,10 +74,11 @@ One initial native-budget regression run returned a Windows sharing violation wh
 
 TypeScript increment validated on Node 22.16.0, npm 11.7.0, TypeScript 5.9.3, and React 19.2.0:
 
-- `npm test`: strict package/declaration build, typechecked example, expected compile-time rejection cases, and 33 passing runtime tests.
+- `npm test`: strict package/declaration build, typechecked example, expected compile-time rejection cases, and 40 passing runtime tests, including seven workload/oracle/measurement helper tests.
 - SDK tests cover immutable schemas, event-specific validation, exact integer wire values, unsafe response rejection, request identity, cancellation, error redaction, reconnect/reset, visibility ordering, callback isolation, and React Strict Mode/skip/argument-change cleanup.
 - Native `deadline_exceeded` subscription errors use capped reconnect backoff and reset snapshots, retain stale rows while reconnecting, and honor `reconnect: false`.
 - `npm run test:server`: the parent integration test and eight subtests passed against the actual Rust daemon. Verified lost staged/synchronous deployment and ingestion acknowledgments, job/receipt recovery, server enforcement through raw HTTP, schema evolution/conflicts, staged failure/cancellation, live visibility, exact amounts, late events, tenant scope, and reconnect after a reset in-memory restart. Temporary processes/credentials are cleaned up; persistent/abrupt recovery is covered separately by Rust tests.
+- `npm run test:benchmark`: two actual-process integration cases passed: a mixed workload verifies intermediate snapshots, receipts, subscription convergence and persisted reopen; an invalid daemon executable verifies failed reporting and credential/process cleanup. Benchmark tooling changes no Rust engine sources or dependencies; the 92-test Rust result above is from the preceding native-budget increment.
 - The prior SDK package dry run included only its manifest and built ESM/declaration files, with no credentials or tests. Build output remains ignored in Git; package exports/packaging rules did not change in the schema increment.
 - Rust regression tests, Clippy, formatting, and SDK checks passed for the staging increment. The 100,001-row case is a correctness/concurrency smoke check, not a production capacity or throughput measurement.
 
@@ -85,6 +87,28 @@ Recovery testing exposed a DuckDB WAL replay failure when altering the events ta
 The React renderer fixture emits its upstream deprecation notice. A browser DOM/hydration run, Linux validation, load testing, and published-package compatibility remain pending; passing Node/lifecycle tests does not establish those results. The SDK is currently a private local workspace package, not an npm release.
 
 The 1-million, 10-million, and 100-million-event workloads, concurrent capacity targets, Linux build, and engine comparison have not been validated.
+
+### Mixed transport development probes
+
+Two sequential, small, closed-loop runs on 13 December 2026 used Windows x86_64, an Intel i5-12450H with 12 logical CPUs and about 16.8 GB host RAM, Node 22.16.0, and the existing debug-path daemon. Each started with a new persistent database, 4,000 unique events, four tenants, 44 commits and 52 successful deliveries. Both used 512 MiB buffer-manager memory, 1 GiB spill allowance and two native execution threads. The binary SHA-256 was `2c2466c4ebd7b3415971c3d77db534ff38cb2718bf872c554cb3924255ac2cef`; raw reports also retain driver hashes and full configuration.
+
+| Observed measurement | 8 readers, queue 16, cancel every 11 | 16 readers, queue 2, cancel every 3 |
+| --- | --- | --- |
+| Ingestion interval | 10.89 s | 15.19 s |
+| Unique events / ingestion second | 367.42 | 263.32 |
+| HTTP successes / attempts | 541 / 594 | 532 / 3,434 |
+| HTTP overloaded | 0 | 2,391 (69.63%) |
+| Client-aborted HTTP attempts | 53 | 511 |
+| Successful HTTP p95 | 363.59 ms | 149.81 ms |
+| Successful write-delivery p95, including replays | 351.11 ms | 448.94 ms |
+| Hot-tenant acknowledgment-to-subscription p95, 36 samples | 411.80 ms | 2,032.97 ms |
+| Subscription reconnect transitions across four tenants | 0 | 84 |
+| Result observations checked | 723 | 665 |
+| Client event-loop utilization | 35.67% | 99.11% |
+
+Both runs matched every captured result digest to its reported commit prefix, covered all acknowledged commits in subscription visibility, and verified full-day results after physical reopen. No unexpected HTTP/write error or HTTP `deadline_exceeded` response was observed. Both sampled a 1,532,589-byte WAL peak and no spill files during load; that is not a hard peak or an exercise of spill saturation. Credentials were removed. Raw reports/databases remain local and ignored under `benchmark-results/mixed-7AgPtq` and `benchmark-results/mixed-OKyWhD`.
+
+These are development observations, not production throughput or freshness guarantees. The pressure run's lower successful-query p95 excludes thousands of rejected/aborted requests and is not evidence of better overall latency. Its client event loop was nearly fully active; CPU usage and server RSS were not measured, so native capacity cannot be inferred. Multiple load knobs changed, the cold tenants had only two or three visibility samples, and no repeatability/confidence interval, release/Linux, open-loop, large retained-data, or fairness-SLO gate was completed. Separate/paced load generation and server resource telemetry are needed before attributing the bottleneck or tuning subscription priorities.
 
 ### Previous core-only smoke measurement
 
@@ -132,7 +156,7 @@ The current staged conflict/deduplication queries need large-dataset profiling. 
 ## Next work
 
 1. Extend unclean-exit recovery testing to termination during I/O, and validate snapshot lifetime limits and large-table deduplication behavior.
-2. Profile explicit native budgets, tenant scheduling, parallel reads, spill saturation, and cancellation under realistic server load; add stronger cleanup/isolation bounds before making throughput/freshness claims.
+2. Extend the mixed transport driver with paced/separate load generation, server resource telemetry, release/Linux runs, repeated measurements, and larger retained datasets. Investigate subscription overload/reconnect behavior under pressure; add stronger cleanup/isolation bounds before making throughput/freshness claims.
 3. Extend subscription groups, shared execution, stalled-client stress tests, and resumable replay after defining journal retention.
 4. Profile and harden staged scheduling/cancellation/cleanup, then compatible data/physical-column/index migrations and isolated application functions. Extend React validation to real browser rendering/hydration.
 5. Expand the benchmark to skewed tenants, concurrent reads, more views, and larger retained datasets before making the final engine decision.

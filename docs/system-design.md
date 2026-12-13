@@ -464,6 +464,8 @@ Correctness checks:
 
 Performance checks:
 
+The first executable mixed transport probe is now `npm run bench:mixed`, documented in [mixed workload benchmark](mixed-workload-benchmark.md). It uses a fresh persistent database, an 80% hot-tenant producer, varying HTTP query arguments, one WebSocket subscription per tenant, duplicates/replays, late events, and requested client cancellations. An independent commit-prefix oracle checks every captured result digest after load, including persisted reopen. Reports separate per-tenant/overall outcomes, latency distributions, acknowledgment-to-subscription visibility, and sampled files/client resource use. The driver retains binary/module hashes and explicit configuration. This is a bounded closed-loop Windows development probe, not the release/Linux, open-loop, large retained-data, server-memory, or engine-selection gate below.
+
 - Test all dataset sizes with ingestion and reads concurrently.
 - Report p50/p95/p99 latency, throughput, freshness, rejection rate, memory, journal/WAL growth, temporary disk, index size, and restart time.
 - Include cold-cache and warm-cache results, varying view counts and subscriber sharing.
