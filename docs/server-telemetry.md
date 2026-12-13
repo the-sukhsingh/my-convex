@@ -4,7 +4,7 @@ Set `ANALYTICS_TELEMETRY_INTERVAL_MS` to 100–60000 to emit one JSON line perio
 
 Trusted Rust hosts can call `AnalyticsServer::telemetry_snapshot()` directly. There is no telemetry HTTP route and no new credential permission. Global measurements must not be exposed to tenant read keys. Samples contain fixed counter names, process ID, uptime, and resource values; they omit tokens, tenant identifiers, query arguments, events, and SQL. Existing non-JSON startup/error diagnostics can still appear on stderr.
 
-Each JSON sample has `type: "analytics_telemetry"`, `formatVersion: 1`, `pid`, `elapsedMs`, `process`, `counters`, and `gauges`. Uptime is monotonic time since server construction. Counters are cumulative since that server instance started; process CPU can include work before server construction. Individual atomic counters, gauges, and resource calls are sampled separately, so a sample is not a transactional snapshot. Restart resets counters. Unknown resource values are JSON null, never zero substituted for unavailable data.
+Each JSON sample has `type: "analytics_telemetry"`, `formatVersion: 1`, `pid`, `elapsedMs`, `process`, `counters`, `gauges`, and the additive `reads` object. Uptime is monotonic time since server construction. Transport counters are cumulative since that server instance started; read counters belong to its shared coordinator/read pool and can predate server construction. Process CPU can also include earlier work. Individual atomic counters, gauges, and resource calls are sampled separately, so a sample is not a transactional snapshot. Recreating the owning instance resets its counters. Unknown resource values are JSON null, never zero substituted for unavailable data.
 
 ## Process measurements
 
@@ -38,7 +38,28 @@ CPU percentage is `100 * delta(cpuMs) / delta(elapsedMs)`: 200% means two CPU co
 | `socket_peer_closed` | Peer teardown observed inside the evaluation helper |
 | `data_send_failures` | Initial snapshot, update, or advance send fails/times out |
 | `heartbeat_expired` | Session's heartbeat grace period expires |
+| `socket_pongs` | Pong received inside evaluation or the outer session loop |
 
-`gauges.httpActive` and `gauges.websocketsActive` are occupied admission permits, including in-progress or unauthenticated work. Counters distinguish selected overload/deadline layers; they are not a census of every socket close, HTTP error, Ping/Pong send, mutation rejection, or native queue lifetime. `socket_peer_closed` excludes peer teardown handled outside evaluation. There are no queue-delay histograms, active-native-snapshot gauges, per-key labels, or tenant metrics yet.
+`gauges.httpActive` and `gauges.websocketsActive` are occupied admission permits, including in-progress or unauthenticated work. Counters distinguish selected overload/deadline layers; they are not a census of every socket close, HTTP error, Ping/Pong send, mutation rejection, or native queue lifetime. `socket_peer_closed` excludes peer teardown handled outside evaluation. There are no per-key labels or tenant metrics.
+
+## Foreground read lifecycle
+
+`reads` combines fixed queries, subscription setup, and refresh across the foreground pool. It excludes writer/staging/direct trusted Engine snapshots, connection cloning before snapshot construction, and transport admission waits. Counters and timing sums use unsigned 64-bit integers; collectors must handle their JSON number precision appropriately at long lifetimes.
+
+| Field | Meaning |
+| --- | --- |
+| `admitted` | Work successfully placed in the foreground read queue |
+| `overloaded`, `unavailable` | Queue admission rejected for quota/capacity or queue closure |
+| `waiting` | Current queued entries, including entries not yet reclaimed after cancellation/expiry |
+| `dequeued` | Entries removed to a worker; a subsequent cancellation can still skip snapshot creation |
+| `discarded` | Entries reclaimed or rejected while queued, including shutdown draining |
+| `activeSnapshots` | Snapshot construction attempts currently inside BEGIN/catalog/evaluation/cleanup; includes failed opens until cleanup finishes |
+| `queueWait` | Time from submission just before queue admission through dequeue or queued discard; includes admission-lock contention |
+| `snapshotLifetime` | Time from snapshot guard construction before BEGIN through rollback and native connection destruction |
+| `snapshotCleanup` | Time from snapshot Drop entry, including watchdog unregister fencing, rollback, and native connection destruction |
+
+Each timing object has `count`, `sumUs`, `maxUs`, `upperBoundsUs`, and `bucketCounts`. Durations are whole microseconds rounded down. Buckets are disjoint, with inclusive upper bounds `[100, 1000, 10000, 100000, 1000000, 5000000, null]`; the final null means greater than five seconds. They are not cumulative Prometheus buckets or exact percentiles. `sumUs / count` is the mean of completed observations only. In-flight work has no completed duration, so inspect active/waiting gauges as well. At quiescence after all accepted work leaves the queue, `admitted = dequeued + discarded = queueWait.count`; live samples may transiently differ because atomics are read separately.
+
+The lifetime guard is the snapshot's final field. It records completion after the native connection has been destroyed, including constructor-error and interrupted-read paths. This relies on [Rust's documented destructor ordering](https://doc.rust-lang.org/reference/destructors.html#destructors.operation): the Drop body runs before fields, which then drop in declaration order. Instrumentation preserves unregister-before-rollback/disconnect ordering. Cleanup duration does not include cancellation-to-native-return delay or prove a hard bound; no cancellation-to-release histogram or oldest-active-age gauge exists yet. These measurements add no database writes or query arguments to diagnostics. Counter/timing overhead has not been independently quantified.
 
 The [mixed benchmark](mixed-workload-benchmark.md) drains stderr and stores only recognized telemetry JSON from its owned first daemon. Its CPU summary spans sampled daemon lifetime, including warmup/drain, rather than exactly matching the load interval. Resource/counter overhead is part of the instrumented workload and has not been independently quantified.
