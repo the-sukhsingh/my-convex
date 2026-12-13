@@ -7,6 +7,7 @@ mod model;
 mod native_limits;
 mod query_reader;
 mod read_control;
+mod read_metrics;
 mod read_queue;
 mod schema_catalog;
 mod schema_definition;
