@@ -16,7 +16,7 @@ cargo run --bin analytics-db-server -- data/analytics.duckdb 127.0.0.1:3210
 
 The generated file contains one 256-bit random operator token, represented by 64 hexadecimal characters. It grants `read`, `ingest`, and `deploy` for the specified tenant. The generator uses mode 0600 on Unix; Windows inherits the destination directory's ACL, which the operator must restrict. Authentication files in `data/` are excluded from Git. Existing key files are unchanged; grant deployment rights explicitly to a trusted operator key and restart to load configuration.
 
-The server requires `ANALYTICS_AUTH_FILE`. It binds to `127.0.0.1:3210` unless a different numeric socket address is provided. `ANALYTICS_QUEUE_CAPACITY` sets the command queue size, from 1 to 1024, default 64. Create the database's parent directory before starting if it differs from the generated authentication directory.
+The server requires `ANALYTICS_AUTH_FILE`. It binds to `127.0.0.1:3210` unless a different numeric socket address is provided. `ANALYTICS_QUEUE_CAPACITY` sets each of two independent waiting queue sizes (mutation/admin and analytical reads), from 1 to 1024, default 64 each, in addition to executing work. The analytical pool has two native worker threads; schema staging keeps its separate reader. Create the database's parent directory before starting if it differs from the generated authentication directory.
 
 Use TLS termination and connection/header/write timeout limits at a reverse proxy for remote deployment. Built-in limits cover request processing and upgraded WebSockets; they do not bound every raw TCP connection lifetime. Docker packaging and production deployment hardening are still pending.
 
@@ -157,17 +157,17 @@ The server sends Ping frames every 20 seconds by default. Browsers answer these 
 
 ## Scheduling and current limits
 
-- After startup, one named owner thread executes all request-driven engine operations. Async network handlers never directly access a native connection.
-- The bounded owner queue uses immediate admission and returns overload errors instead of adding unlimited waiters.
-- Reads and subscription refreshes currently share the owner queue with writes. This preserves straightforward ordering but lets a slow read delay ingestion. A separate bounded read pool is future work.
+- After startup, one named owner thread executes writes and schema administration. Two dedicated native read workers execute fixed minute-series queries and subscription evaluations. Async network handlers never directly access a native connection.
+- Both bounded foreground queues use immediate admission and the existing overload response. Saturating the read queue does not consume mutation queue capacity; per-tenant fair scheduling is still pending.
+- Reads begin their snapshot at execution, rather than queue admission. In-flight reads may return an older commit than a concurrent write; a query started after awaiting a mutation receipt observes at least that commit. Independent reads can finish out of order and do not form one dashboard snapshot.
 - Default active HTTP request work is limited to 32 and upgraded WebSocket sessions to 64, including unauthenticated sessions.
 - The HTTP/body-processing deadline is 10 seconds. Subscription evaluation also has a deadline. Native work already started is not forcibly interrupted by these deadlines.
-- Snapshot objects remain inside synchronous owner commands and are dropped before replying; the transport does not hold native snapshots across socket waits.
-- Shutdown stops admission, closes WebSocket tasks, drains accepted live commands, closes DuckDB, and joins the owner thread.
+- Analytical snapshots remain inside synchronous read commands and are dropped before replying; the transport does not hold native snapshots across socket waits. Concurrency is bounded, but native memory and snapshot duration do not yet have hard limits.
+- Shutdown stops admission, closes WebSocket tasks, drains accepted live commands on both queues, and joins the owner and read workers before completing. Ordinary executing reads are allowed to finish; only staged validation currently has native interruption.
 
 The daemon handles Ctrl+C and has a Unix SIGTERM path. Linux execution remains a separate validation gate; the current development checks run on Windows.
 
-The journal, staged jobs, commit markers, schema versions, receipts, and raw events are still retained indefinitely. Per-key rate limits, distributed coordination, query caches, persisted subscriptions, TypeScript function deployment, funnels/retention, and production benchmark claims remain outside this transport. Staged history scans use a separate reader; ordinary queries and synchronous deployments still use the owner queue.
+The journal, staged jobs, commit markers, schema versions, receipts, and raw events are still retained indefinitely. Per-key rate limits, distributed coordination, query caches, persisted subscriptions, TypeScript function deployment, funnels/retention, and production benchmark claims remain outside this transport. Synchronous deployments still occupy the mutation owner; use staged validation for large histories. The read pool isolates foreground scheduling, but its workers still share the same embedded database's CPU, memory, storage, and native locks with ingestion.
 
 ## PowerShell HTTP example
 

@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated: 12 December 2026.
+Updated: 13 December 2026.
 
 ## Current milestone
 
@@ -35,15 +35,19 @@ Implemented:
 - Companion ingestion commit markers written atomically with new event batches; no whole-deployment 100,000-row cap on the staged path.
 - Job-scoped native reader interruption on explicit cancellation and shutdown, with cooperative cancellation checks and identity-guarded retry of native interruption.
 - Target-specific MSVC `/EHsc` configuration and a build guard for bundled DuckDB exception cleanup.
+- A bounded two-worker native read pool for fixed queries and subscription evaluations, independent of mutation admission and the staged-schema reader.
+- Snapshot-based subscription evaluation/cursor refresh, independent foreground queue overload, and draining/joining read workers during shutdown.
 
 ## Validation
 
 Validated on Windows x86_64 with Rust 1.89.0 and the MSVC target:
 
-- `cargo test --locked --offline -j 4`: 64 tests passed (18 library tests, 20 core integration/harness tests, 9 schema integration/harness tests, 13 live-server integration tests, 3 staging integration/harness tests, and 1 native-error recovery test).
+- `cargo test --locked --offline -j 4`: 68 tests passed (21 library tests, 20 core integration/harness tests, 9 schema integration/harness tests, 13 live-server integration tests, 3 staging integration/harness tests, 1 parallel-read integration test, and 1 native-error recovery test).
 - `cargo clippy --locked --offline --all-targets -j 4 -- -D warnings`: passed.
 - `cargo fmt --all --check`: passed.
 - The owner-queue tests cover overload rejection, cancelled queued writes, durable commit notifications, accepted-work draining, and notification closure when the owner stops.
+- Reader barrier tests pin two real snapshots while ingestion commits, verify independent read/write overload, keep the other worker available during a blocked read, and drain accepted reads before shutdown/file reopen. A snapshot handoff fixture checks commits made before initial delivery and rejects backward cursor movement.
+- Eight concurrent callers compare every returned snapshot's tenant counts/exact sums to an independent commit-prefix oracle while 32 alternating-tenant batches arrive in reverse event-time order and replay their request IDs. Tenant event/request IDs deliberately collide. This is a correctness fixture, not a throughput measurement.
 - Loopback HTTP/WebSocket tests cover authentication, scoped permissions, tenant isolation, retries/conflicts, body limits, slow-body deadlines, late-event updates, handoff/reconnect, origins, socket limits/authentication deadlines, version rejection, and shutdown.
 - Credential-generation tests verify key shape, non-disclosure to stdout/stderr, refusal to overwrite existing files, and Unix file-mode assertions when running on Unix.
 - Schema checks cover validator wire semantics, whole-batch rejection, tenant scope, history compatibility, concurrent/stale deployments, old-receipt replay, scan budgets, catalog rollback after injected failure, persistence/reopen, abrupt-exit WAL recovery, and migration preserving source/rollup/journal fixtures.
@@ -110,14 +114,14 @@ Query/mutation references bind fixed operations and do not upload or execute han
 
 Events, receipts, and journal entries are retained indefinitely. Deletion and retention are not implemented, and manual truncation would break the contract. The server drops native snapshots before replying, but native database execution/memory limits and low-level snapshot lifetimes are not forcibly enforced. A response timeout does not cancel an already executing native transaction.
 
-The first server serializes reads, subscription refreshes, and writes on one owner queue. It has no reserved interactive lanes or per-tenant rate/fairness controls yet; slow reads can delay ingestion. WebSocket notifications coalesce, but query execution is not yet shared across connections and separate sockets are not one snapshot group. These are implementation limits against the broader design, not claims that those design gates are complete.
+The server now separates a bounded mutation/admin queue from a bounded two-worker foreground read queue. Staged validation retains its dedicated reader. A full read queue cannot consume mutation slots, and pinned snapshots allow ingestion to proceed; shared native CPU/memory/storage/locks can still affect it. There are no per-tenant rate/fairness controls, reserved priorities within a lane, hard analytical snapshot lifetimes, or native cancellation for ordinary reads. Synchronous schema deployment still occupies the owner. WebSocket notifications coalesce, but query execution is not yet shared across connections and separate sockets are not one snapshot group. No mixed-workload capacity target is established by the concurrency correctness tests.
 
 The current staged conflict/deduplication queries need large-dataset profiling. A passing small benchmark does not establish that they scale to the design's target. The one-tenant benchmark also does not validate competing readers, many distinct subscriptions, or realistic data distributions.
 
 ## Next work
 
 1. Extend unclean-exit recovery testing to termination during I/O, and validate snapshot lifetime limits and large-table deduplication behavior.
-2. Profile the server path and introduce bounded parallel reads and fair admission before making throughput/freshness claims.
+2. Profile the bounded parallel read/server path; add fair admission, snapshot lifetime limits, and native analytical cancellation before making throughput/freshness claims.
 3. Extend subscription groups, shared execution, stalled-client stress tests, and resumable replay after defining journal retention.
 4. Profile and harden staged scheduling/cancellation/cleanup, then compatible data/physical-column/index migrations and isolated application functions. Extend React validation to real browser rendering/hydration.
 5. Expand the benchmark to skewed tenants, concurrent reads, more views, and larger retained datasets before making the final engine decision.
