@@ -36,17 +36,21 @@ Implemented:
 - Job-scoped native reader interruption on explicit cancellation and shutdown, with cooperative cancellation checks and identity-guarded retry of native interruption.
 - Target-specific MSVC `/EHsc` configuration and a build guard for bundled DuckDB exception cleanup.
 - A bounded two-worker native read pool for fixed queries and subscription evaluations, independent of mutation admission and the staged-schema reader.
-- Snapshot-based subscription evaluation/cursor refresh, independent foreground queue overload, and draining/joining read workers during shutdown.
+- Snapshot-based subscription evaluation/cursor refresh, independent foreground queue overload, and joining read workers during shutdown.
+- Configurable admission-to-evaluation analytical deadlines, cancelled-future guards, and an independent native read watchdog with request-scoped interruption.
+- Snapshot-owned registration that fences interruption before native rollback/disconnect, startup-error cleanup, active/queued read cancellation on shutdown, and WebSocket teardown handling during evaluation.
 
 ## Validation
 
 Validated on Windows x86_64 with Rust 1.89.0 and the MSVC target:
 
-- `cargo test --locked --offline -j 4`: 68 tests passed (21 library tests, 20 core integration/harness tests, 9 schema integration/harness tests, 13 live-server integration tests, 3 staging integration/harness tests, 1 parallel-read integration test, and 1 native-error recovery test).
+- `cargo test --locked --offline -j 4`: 78 tests passed (31 library tests, 20 core integration/harness tests, 9 schema integration/harness tests, 13 live-server integration tests, 3 staging integration/harness tests, 1 parallel-read integration test, and 1 native-error recovery test).
 - `cargo clippy --locked --offline --all-targets -j 4 -- -D warnings`: passed.
 - `cargo fmt --all --check`: passed.
 - The owner-queue tests cover overload rejection, cancelled queued writes, durable commit notifications, accepted-work draining, and notification closure when the owner stops.
-- Reader barrier tests pin two real snapshots while ingestion commits, verify independent read/write overload, keep the other worker available during a blocked read, and drain accepted reads before shutdown/file reopen. A snapshot handoff fixture checks commits made before initial delivery and rejects backward cursor movement.
+- Reader barrier tests pin two real snapshots while ingestion commits, verify independent read/write overload, keep the other worker available during a blocked read, and reject queued reads on shutdown before file reopen. A snapshot handoff fixture checks commits made before initial delivery and rejects backward cursor movement.
+- Deliberately long native reads verify query/setup/refresh deadlines while the mutation owner is blocked, repeated future-abort cleanup and worker reuse, shutdown interruption/file reopen with receipt replay, and constructor-error unregistration. Expired/cancelled queued work never enters a snapshot; invalid budgets reject before database creation. Timing assertions are fixture bounds, not latency guarantees.
+- Native/outer HTTP deadline tests verify redacted 504 errors and recovery. WebSocket tests cover native deadline frames and repeated disconnects during initial evaluation and refresh, requiring both workers to be reclaimed before more work can start.
 - Eight concurrent callers compare every returned snapshot's tenant counts/exact sums to an independent commit-prefix oracle while 32 alternating-tenant batches arrive in reverse event-time order and replay their request IDs. Tenant event/request IDs deliberately collide. This is a correctness fixture, not a throughput measurement.
 - Loopback HTTP/WebSocket tests cover authentication, scoped permissions, tenant isolation, retries/conflicts, body limits, slow-body deadlines, late-event updates, handoff/reconnect, origins, socket limits/authentication deadlines, version rejection, and shutdown.
 - Credential-generation tests verify key shape, non-disclosure to stdout/stderr, refusal to overwrite existing files, and Unix file-mode assertions when running on Unix.
@@ -63,8 +67,9 @@ Windows compilation reported nonfatal incremental-cache hard-link failures and c
 
 TypeScript increment validated on Node 22.16.0, npm 11.7.0, TypeScript 5.9.3, and React 19.2.0:
 
-- `npm test`: strict package/declaration build, typechecked example, expected compile-time rejection cases, and 32 passing runtime tests.
+- `npm test`: strict package/declaration build, typechecked example, expected compile-time rejection cases, and 33 passing runtime tests.
 - SDK tests cover immutable schemas, event-specific validation, exact integer wire values, unsafe response rejection, request identity, cancellation, error redaction, reconnect/reset, visibility ordering, callback isolation, and React Strict Mode/skip/argument-change cleanup.
+- Native `deadline_exceeded` subscription errors use capped reconnect backoff and reset snapshots, retain stale rows while reconnecting, and honor `reconnect: false`.
 - `npm run test:server`: the parent integration test and eight subtests passed against the actual Rust daemon. Verified lost staged/synchronous deployment and ingestion acknowledgments, job/receipt recovery, server enforcement through raw HTTP, schema evolution/conflicts, staged failure/cancellation, live visibility, exact amounts, late events, tenant scope, and reconnect after a reset in-memory restart. Temporary processes/credentials are cleaned up; persistent/abrupt recovery is covered separately by Rust tests.
 - The prior SDK package dry run included only its manifest and built ESM/declaration files, with no credentials or tests. Build output remains ignored in Git; package exports/packaging rules did not change in the schema increment.
 - Rust regression tests, Clippy, formatting, and SDK checks passed for the staging increment. The 100,001-row case is a correctness/concurrency smoke check, not a production capacity or throughput measurement.
@@ -108,20 +113,20 @@ This is a server prototype with scoped static API keys, not application user ses
 
 Schemas are optional until first deployment, then enforced on new ingestion. The original synchronous checks retain their total 100,000-row/byte/work/time gates and occupy the owner. Background staging instead uses short read pages, immutable commit markers, and transactional live-write candidate checks; it has no total historical row/byte/time scan cap. It admits one validating job per tenant and 16 globally, with one separate reader. It is not a general analytics read pool or distributed scheduler.
 
-Staged pages have cooperative row/byte/work/time budgets, while native sort/join execution and memory remain unbounded by those budgets. Explicit cancellation and shutdown interrupt the dedicated reader. This has no hard completion deadline and does not implement cancellation for ordinary queries, writes, or HTTP timeouts. Million-row staging performance, wide/skewed workloads, terminal-job cleanup, and data-rewriting migrations remain unimplemented/unverified. Shutdown waits for native cleanup. Source rows must remain immutable until retention/deletion/correction are integrated with the staged baseline contract.
+Staged pages have cooperative row/byte/work/time budgets, while native sort/join execution and memory remain unbounded by those budgets. Explicit cancellation and shutdown interrupt the dedicated staging reader under a separate policy from foreground read deadlines. Neither path guarantees hard cleanup completion time. Running writes/synchronous deployments are not interrupted by HTTP timeouts. Million-row staging performance, wide/skewed workloads, terminal-job cleanup, and data-rewriting migrations remain unimplemented/unverified. Shutdown waits for native cleanup. Source rows must remain immutable until retention/deletion/correction are integrated with the staged baseline contract.
 
 Query/mutation references bind fixed operations and do not upload or execute handlers. Named API types flow through imports rather than generated files. The declared `events` table does not create new physical tables, typed columns, or indexes. Deployment/version records are retained indefinitely. These are explicit limits against the full developer contract.
 
-Events, receipts, and journal entries are retained indefinitely. Deletion and retention are not implemented, and manual truncation would break the contract. The server drops native snapshots before replying, but native database execution/memory limits and low-level snapshot lifetimes are not forcibly enforced. A response timeout does not cancel an already executing native transaction.
+Events, receipts, and journal entries are retained indefinitely. Deletion and retention are not implemented, and manual truncation would break the contract. Foreground success/native budget errors follow snapshot cleanup. An outer transport deadline may reply earlier while read cancellation finishes; client abort does not prove the server already observed disconnection. Mutations can still commit after a response timeout. Native memory, cleanup duration, and direct trusted Engine snapshot lifetimes are not forcibly bounded.
 
-The server now separates a bounded mutation/admin queue from a bounded two-worker foreground read queue. Staged validation retains its dedicated reader. A full read queue cannot consume mutation slots, and pinned snapshots allow ingestion to proceed; shared native CPU/memory/storage/locks can still affect it. There are no per-tenant rate/fairness controls, reserved priorities within a lane, hard analytical snapshot lifetimes, or native cancellation for ordinary reads. Synchronous schema deployment still occupies the owner. WebSocket notifications coalesce, but query execution is not yet shared across connections and separate sockets are not one snapshot group. No mixed-workload capacity target is established by the concurrency correctness tests.
+The server separates a bounded mutation/admin queue from a bounded two-worker foreground read queue. An independent watchdog applies the default five-second analytical budget and future/shutdown cancellation; staged validation retains its dedicated reader. A full read queue cannot consume mutation slots, and pinned snapshots allow ingestion to proceed; shared native CPU/memory/storage/locks can still affect it. There are no per-tenant rate/fairness controls, reserved priorities within a lane, or hard cleanup completion bounds. Synchronous schema deployment still occupies the owner. WebSocket notifications coalesce, but query execution is not yet shared across connections and separate sockets are not one snapshot group. No mixed-workload capacity target is established by the concurrency correctness tests.
 
 The current staged conflict/deduplication queries need large-dataset profiling. A passing small benchmark does not establish that they scale to the design's target. The one-tenant benchmark also does not validate competing readers, many distinct subscriptions, or realistic data distributions.
 
 ## Next work
 
 1. Extend unclean-exit recovery testing to termination during I/O, and validate snapshot lifetime limits and large-table deduplication behavior.
-2. Profile the bounded parallel read/server path; add fair admission, snapshot lifetime limits, and native analytical cancellation before making throughput/freshness claims.
+2. Profile the bounded parallel read/server path and cancellation under realistic load; add fair admission, memory/temp-space controls, and stronger cleanup bounds before making throughput/freshness claims.
 3. Extend subscription groups, shared execution, stalled-client stress tests, and resumable replay after defining journal retention.
 4. Profile and harden staged scheduling/cancellation/cleanup, then compatible data/physical-column/index migrations and isolated application functions. Extend React validation to real browser rendering/hydration.
 5. Expand the benchmark to skewed tenants, concurrent reads, more views, and larger retained datasets before making the final engine decision.
