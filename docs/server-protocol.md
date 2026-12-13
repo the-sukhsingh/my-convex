@@ -168,6 +168,8 @@ The server sends Ping frames every 20 seconds by default. Browsers answer these 
 
 Pong frames received during subscription evaluation update the same heartbeat timestamp used between evaluations. Read pressure therefore cannot discard a received heartbeat acknowledgment. The session still expires an unresponsive peer after its existing grace policy; evaluation/send waits can delay when the outer heartbeat check runs, so this is not a hard disconnect deadline. Operator telemetry counts received Pongs separately from heartbeat expiry.
 
+Stress regression fixtures repeat three admission-overload/recovery cycles while two tenants continue writing and replaying receipts. Notifications continue past a shortened two-second admission window; they must not renew it. Each cycle checks exact tenant counts/sums and queue drain; a final reconnect verifies reset visibility. Three real loopback sessions deliberately stop polling after their initial snapshot, then verify heartbeat expiry, permit reclamation, and exact reset recovery. A separate WebSocket fixture fills a 64-byte in-memory transport and exercises the same data-send deadline helper while coordinated reads/writes complete with no active native snapshot. This last fixture tests framing/backpressure and the send helper, rather than the complete Axum session or operating-system TCP buffering. These are bounded correctness checks, not a long-duration soak, resource ceiling, or throughput/freshness guarantee.
+
 ## Scheduling and current limits
 
 - After startup, one named owner thread executes writes and schema administration. Two dedicated native read workers execute fixed minute-series queries and subscription evaluations. Async network handlers never directly access a native connection.
