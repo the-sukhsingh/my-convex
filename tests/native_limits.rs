@@ -100,6 +100,12 @@ async fn daemon_accepts_explicit_budgets_and_recovers_acknowledged_writes_after_
             .spawn()
             .unwrap(),
     );
+    let mut stderr = child.0.stderr.take().unwrap();
+    let diagnostics = std::thread::spawn(move || {
+        let mut output = String::new();
+        std::io::Read::read_to_string(&mut stderr, &mut output).unwrap();
+        output
+    });
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
@@ -159,8 +165,7 @@ async fn daemon_accepts_explicit_budgets_and_recovers_acknowledged_writes_after_
     // Intentionally bypass graceful shutdown to exercise acknowledged WAL recovery.
     child.0.kill().unwrap();
     child.0.wait().unwrap();
-    let mut diagnostics = String::new();
-    std::io::Read::read_to_string(&mut child.0.stderr.take().unwrap(), &mut diagnostics).unwrap();
+    let diagnostics = diagnostics.join().unwrap();
     assert!(!diagnostics.contains(TOKEN));
     let samples: Vec<Value> = diagnostics
         .lines()
@@ -171,6 +176,17 @@ async fn daemon_accepts_explicit_budgets_and_recovers_acknowledged_writes_after_
             .iter()
             .any(|sample| sample["counters"]["query_attempts"].as_u64().unwrap_or(0) >= 1)
     );
+    let completed = samples
+        .iter()
+        .find(|sample| {
+            sample["reads"]["snapshotCleanup"]["count"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        })
+        .unwrap();
+    assert_eq!(completed["reads"]["activeSnapshots"], 0);
+    assert_eq!(completed["reads"]["waiting"], 0);
     #[cfg(windows)]
     assert!(
         samples

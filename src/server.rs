@@ -127,6 +127,7 @@ impl AnalyticsServer {
         json!({"type":"analytics_telemetry", "formatVersion":1, "pid":std::process::id(),
             "elapsedMs":self.state.started.elapsed().as_secs_f64() * 1000.0,
             "process":crate::telemetry::resources(), "counters":self.state.counters.snapshot(),
+            "reads":self.state.owner.read_telemetry(),
             "gauges":{"httpActive":self.state.options.max_http_requests - self.state.requests.available_permits(),
                 "websocketsActive":self.state.options.max_websockets - self.state.sockets.available_permits()}})
     }
